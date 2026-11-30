@@ -31,6 +31,7 @@ import com.nuvio.app.features.player.SubtitleOutlineColorSwatches
 import com.nuvio.app.features.player.SubtitleStyleState
 import com.nuvio.app.features.player.SubtitleTrack
 import com.nuvio.app.features.player.inferForcedSubtitleTrack
+import com.nuvio.app.features.player.subtitleFormatBadgeForCodec
 import com.nuvio.app.features.player.toStorageHexString
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.decodeFromString
@@ -144,9 +145,15 @@ internal class NativePlayerController(
     private var onEvent: (String, Double) -> Boolean = { _, _ -> false }
     private var onScrubChange: (Long) -> Boolean = { false }
     private var onScrubFinished: (Long) -> Boolean = { false }
-    private val eventSink = NativePlayerEventSink { type, value ->
+    private fun eventSinkFor(source: PendingSource) = NativePlayerEventSink { type, value ->
         SwingUtilities.invokeLater {
-            handlePlayerEvent(type, value)
+            if (type == "mpvEndFileError") {
+                if (!releaseRequested && pendingSource === source) {
+                    source.onError("Playback failed (mpv error ${value.toInt()}).")
+                }
+            } else {
+                handlePlayerEvent(type, value)
+            }
         }
     }
 
@@ -348,7 +355,7 @@ internal class NativePlayerController(
                     // Handed-over live preview of this very url: adopt it (no reconnect, initialPositionMs ignored).
                     val adopted = if (acceptHandoff && pending.headerLines.isEmpty()) {
                         NativePlayerHandoff.take(pending.sourceUrl)?.let { taken ->
-                            runCatching { nativePromote(taken, hostViewPtr, eventSink) }
+                            runCatching { nativePromote(taken, hostViewPtr, eventSinkFor(pending)) }
                                 .onFailure { error ->
                                     log.w(error) { "preview promotion failed, falling back to create" }
                                     runCatching { nativeDispose(taken) }
@@ -366,7 +373,7 @@ internal class NativePlayerController(
                         pending.decoderPriority,
                         pending.nvidiaRtxSuperResolutionEnabled,
                         pending.nvidiaRtxHdrEnabled,
-                        eventSink,
+                        eventSinkFor(pending),
                     ).also { if (it == 0L) error("Native player did not return a handle.") }
                 }.onSuccess { created ->
                     val accepted = synchronized(lifecycleLock) {
@@ -1140,7 +1147,7 @@ internal class NativePlayerController(
             SubtitleTrack(
                 index = track.index,
                 id = track.id,
-                label = track.label,
+                label = track.label.takeUnless { it.equals(track.language, ignoreCase = true) }.orEmpty(),
                 language = track.language.takeUnless(String::isBlank),
                 isSelected = track.selected,
                 isForced = track.forced || inferForcedSubtitleTrack(
@@ -1148,6 +1155,7 @@ internal class NativePlayerController(
                     language = track.language,
                     trackId = track.id,
                 ),
+                formatBadge = subtitleFormatBadgeForCodec(track.codec),
             )
         }
 
@@ -1226,11 +1234,15 @@ internal class NativePlayerController(
         }
     }
 
+    override val supportsAssStyleCustomization = true
+
+    override val rendersAssNatively = true
+
     override fun applySubtitleStyle(style: SubtitleStyleState, useLibass: Boolean) {
         pendingSubtitleStyle = style
-        pendingUseLibass = useLibass
+        pendingUseLibass = !style.appearance.customizeAss
         handle.takeIf { it != 0L }?.let { current ->
-            applySubtitleStyle(current, style, useLibass)
+            applySubtitleStyle(current, style, !style.appearance.customizeAss)
         }
     }
 
@@ -1301,6 +1313,7 @@ private data class NativeMpvTrack(
     val id: String = "",
     val label: String = "",
     val language: String = "",
+    val codec: String = "",
     val selected: Boolean = false,
     val forced: Boolean = false,
 )
@@ -1367,7 +1380,7 @@ private fun SubtitleStyleState.toMpvSubtitleShadow(): MpvSubtitleShadow {
 }
 
 private fun SubtitleStyleState.toMpvSubtitleFontSize(): Float =
-    (fontSizeSp * 3f).coerceIn(18f, 96f)
+    (fontSizeSp * 3f).coerceIn(18f, 120f)
 
 private fun Int.toHexByte(): String {
     val digits = "0123456789ABCDEF"
@@ -1566,6 +1579,8 @@ private fun PlayerControlsState.toControlsJson(isFullscreen: Boolean, onImageRea
         appendJsonField("subtitleAddonsTabLabel", subtitleAddonsTabLabel)
         append(',')
         appendJsonField("subtitleStyleTabLabel", subtitleStyleTabLabel)
+        append(',')
+        appendJsonField("customSubtitleStyleLabel", customSubtitleStyleLabel)
         append(',')
         appendJsonField("forcedLabel", forcedLabel)
         append(',')
@@ -1818,6 +1833,10 @@ private fun PlayerControlsState.toControlsJson(isFullscreen: Boolean, onImageRea
         append(',')
         appendJsonField("useCustomSubtitles", useCustomSubtitles)
         append(',')
+        appendJsonField("showCustomSubtitleStyleToggle", showCustomSubtitleStyleToggle)
+        append(',')
+        appendJsonField("customSubtitleStylingEnabled", customSubtitleStylingEnabled)
+        append(',')
         appendJsonField("subtitleDelayMs", subtitleDelayMs)
         append(',')
         appendJsonField("hasSelectedAddonSubtitle", hasSelectedAddonSubtitle)
@@ -1868,6 +1887,10 @@ private fun PlayerControlsState.toControlsJson(isFullscreen: Boolean, onImageRea
         appendJsonField("chapterRemainingTemplate", chapterRemainingTemplate)
         append(',')
         appendJsonField("autoSyncedLabel", autoSyncedLabel)
+        append(',')
+        appendJsonField("subtitleSyncState", subtitleSyncState)
+        append(',')
+        appendJsonField("subtitleSyncStateLabel", subtitleSyncStateLabel)
         append(',')
         appendJsonField("streamInfoLabel", streamInfoLabel)
         append(',')
@@ -2086,6 +2109,8 @@ private fun StringBuilder.appendSubtitleOptionItemJson(item: PlayerControlSubtit
     appendJsonField("title", item.title)
     append(',')
     appendJsonField("metadata", item.metadata)
+    append(',')
+    appendJsonField("formatBadge", item.formatBadge)
     append(',')
     appendJsonField("isSelected", item.isSelected)
     append(',')
