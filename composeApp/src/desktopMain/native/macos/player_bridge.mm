@@ -86,13 +86,16 @@ static constexpr double kMaxVolumePercent = 200.0;
 @end
 
 @interface PlayerControlsWebView : WKWebView
+@property(nonatomic) BOOL preview; // IPTV preview HUD: never first responder, no title-bar drag
 @end
 
 @implementation PlayerControlsWebView
 
+- (BOOL)acceptsFirstResponder { return self.preview ? NO : [super acceptsFirstResponder]; }
+
 - (BOOL)isTitleBarPoint:(NSPoint)point {
     NSWindow *window = self.window;
-    if (!window
+    if (self.preview || !window
         || !(window.styleMask & NSWindowStyleMaskTitled)
         || !(window.styleMask & NSWindowStyleMaskFullSizeContentView)
         || (window.styleMask & NSWindowStyleMaskFullScreen)) {
@@ -129,13 +132,19 @@ static constexpr double kMaxVolumePercent = 200.0;
                    decoderPriority:(int)decoderPriority
                            javaVm:(JavaVM *)javaVm
                         eventSink:(jobject)eventSink
-                      eventMethod:(jmethodID)eventMethod;
+                      eventMethod:(jmethodID)eventMethod
+                      previewMode:(BOOL)previewMode
+                     previewFrame:(NSRect)previewFrame;
+- (void)sendPlayerEvent:(NSString *)type value:(double)value;
 - (void)shutdown;
 - (void)updateControlsJson:(NSString *)controlsJson;
 - (void)requestFocus;
 - (void)beginWindowDrag;
 - (void)reparentSurfaceToHostView:(NSView *)hostView;
+- (BOOL)promotePreviewToHostView:(NSView *)hostView eventSink:(jobject)eventSink eventMethod:(jmethodID)eventMethod;
+- (BOOL)demoteToPreviewInHostView:(NSView *)hostView frame:(NSRect)awtFrame hidden:(BOOL)hidden eventSink:(jobject)eventSink eventMethod:(jmethodID)eventMethod;
 - (void)setPaused:(BOOL)paused;
+- (void)loadPreviewUrl:(NSString *)url;
 - (BOOL)isPaused;
 - (void)seekToMilliseconds:(long long)positionMs;
 - (void)seekByMilliseconds:(long long)offsetMs;
@@ -168,6 +177,7 @@ static constexpr double kMaxVolumePercent = 200.0;
                                   subPos:(int)subPos
                                useLibass:(BOOL)useLibass
                                 stripSdh:(BOOL)stripSdh;
+- (void)syncSubtitleTrackOverride;
 - (void)applySubtitleAppearanceWithFont:(NSString *)font
                               fontsDir:(NSString *)fontsDir
                            shadowColor:(NSString *)shadowColor
@@ -1084,8 +1094,50 @@ static NSString *javaScriptStringLiteral(NSString *value) {
     return [jsonArray substringWithRange:NSMakeRange(1, jsonArray.length - 2)];
 }
 
+// Preview mode: a plain container sized to the embedded Compose box. It never takes first responder
+// (so keyboard focus stays with the AWT view) and reports double-clicks, which the native video
+// view would otherwise swallow, back to the JVM.
+@interface NuvioPreviewContainerView : NSView
+@property(nonatomic, weak) MpvWebPlayer *player;
+@property(nonatomic) BOOL fullWindow; // in-place fullscreen: follows the content view, ignores setPreviewFrame
+@end
+
+@implementation NuvioPreviewContainerView
+- (BOOL)acceptsFirstResponder { return NO; }
+- (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
+- (void)mouseDown:(NSEvent *)event {
+    if (event.clickCount == 2) {
+        [self.player sendPlayerEvent:@"previewDoubleClick" value:1.0];
+    }
+}
+@end
+
+// Frame in AWT window coordinates (points, origin top-left) -> contentView coordinates.
+static NSRect previewFrameInContentView(NSView *contentView, NSRect awtFrame) {
+    NSRect frame = awtFrame;
+    if (!contentView.isFlipped) {
+        frame.origin.y = contentView.bounds.size.height - awtFrame.origin.y - awtFrame.size.height;
+    }
+    return frame;
+}
+
 static void setMpvOptionString(mpv_handle *mpv, const char *name, const char *value) {
     mpv_set_option_string(mpv, name, value);
+}
+
+// Live-cushion tuning applied at runtime when a core moves between preview and full player.
+static void setLiveTuning(mpv_handle *mpv, BOOL full) {
+    const char *kv[][2] = {
+        {"hls-bitrate", full ? "max" : "min"},
+        {"demuxer-lavf-o", full ? "live_start_index=-3" : "live_start_index=-1"},
+        {"cache-pause-initial", full ? "yes" : "no"},
+        {"cache-pause-wait", full ? "4" : "1"},
+        {"demuxer-readahead-secs", full ? "10" : "2"}, // must exceed cache-pause-wait or resume never fires
+    };
+    for (auto &p : kv) {
+        int rc = mpv_set_property_string(mpv, p[0], p[1]);
+        if (rc < 0) NSLog(@"[mpv] set %s failed: %s", p[0], mpv_error_string(rc));
+    }
 }
 
 @implementation MpvWebPlayer {
@@ -1132,6 +1184,8 @@ static void setMpvOptionString(mpv_handle *mpv, const char *name, const char *va
     std::atomic_bool _aoIsAvfoundation;
     std::atomic<double> _requestedVolumePercent;
     BOOL _didFocusControlsWebView;
+    BOOL _previewMode;
+    NuvioPreviewContainerView *_previewContainer;
     BOOL _controlsWebReady;
     BOOL _fullscreenTransitionActive;
     NSString *_pendingControlsJson;
@@ -1149,9 +1203,11 @@ static void setMpvOptionString(mpv_handle *mpv, const char *name, const char *va
     uint64_t _cachedPositionGeneration;
     std::atomic<double> _cachedCacheAheadSeconds;
     std::atomic<double> _cachedSpeed;
+    std::atomic<double> _previewLoadAt; // CACurrentMediaTime() of the last preview loadfile, 0 = reported
     std::atomic_bool _cachedPaused;
     std::atomic_bool _cachedLoading;
     std::atomic_bool _cachedEnded;
+    std::mutex _subtitleStyleMutex;
     BOOL _hasAppliedSubtitleStyle;
     BOOL _appliedSubtitleUseLibass;
     NSString *_appliedSubtitleTextColor;
@@ -1160,7 +1216,11 @@ static void setMpvOptionString(mpv_handle *mpv, const char *name, const char *va
     double _appliedSubtitleOutlineSize;
     BOOL _appliedSubtitleBold;
     double _appliedSubtitleFontSize;
+    int64_t _appliedSubtitleRawPosition;
     int64_t _appliedSubtitlePosition;
+    double _appliedSubtitleScale;
+    NSString *_appliedSubtitleAssOverride;
+    NSString *_appliedSubtitleAssStyleOverride;
     BOOL _appliedSubtitleStripSdh;
 }
 
@@ -1173,7 +1233,9 @@ static void setMpvOptionString(mpv_handle *mpv, const char *name, const char *va
                    decoderPriority:(int)decoderPriority
                            javaVm:(JavaVM *)javaVm
                         eventSink:(jobject)eventSink
-                      eventMethod:(jmethodID)eventMethod {
+                      eventMethod:(jmethodID)eventMethod
+                      previewMode:(BOOL)previewMode
+                     previewFrame:(NSRect)previewFrame {
     self = [super init];
     if (!self) {
         return nil;
@@ -1196,7 +1258,20 @@ static void setMpvOptionString(mpv_handle *mpv, const char *name, const char *va
     _eventSink = eventSink;
     _eventMethod = eventMethod;
 
-    _hostView = hostView;
+    _previewMode = previewMode;
+    NSResponder *previousFirstResponder = hostView.window.firstResponder;
+    if (_previewMode) {
+        // hostView is the whole AWT window content view; confine everything to a child container.
+        _previewContainer = [[NuvioPreviewContainerView alloc]
+            initWithFrame:previewFrameInContentView(hostView, previewFrame)];
+        _previewContainer.player = self;
+        _previewContainer.wantsLayer = YES;
+        _previewContainer.layer.masksToBounds = YES;
+        [hostView addSubview:_previewContainer];
+        _hostView = _previewContainer;
+    } else {
+        _hostView = hostView;
+    }
     _hostView.wantsLayer = YES;
     _hostView.layer.backgroundColor = NSColor.blackColor.CGColor;
     [_hostView setPostsFrameChangedNotifications:YES];
@@ -1205,6 +1280,7 @@ static void setMpvOptionString(mpv_handle *mpv, const char *name, const char *va
     _videoView = [[PlayerMetalView alloc] initWithFrame:_hostView.bounds];
     [_hostView addSubview:_videoView];
 
+    {
     _scriptHandler = [PlayerScriptHandler new];
     _scriptHandler.player = self;
     WKUserContentController *contentController = [WKUserContentController new];
@@ -1213,6 +1289,7 @@ static void setMpvOptionString(mpv_handle *mpv, const char *name, const char *va
     WKWebViewConfiguration *configuration = [WKWebViewConfiguration new];
     configuration.userContentController = contentController;
     _webView = [[PlayerControlsWebView alloc] initWithFrame:_hostView.bounds configuration:configuration];
+    ((PlayerControlsWebView *)_webView).preview = _previewMode;
     _webView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     _webView.wantsLayer = YES;
     [_webView setValue:@NO forKey:@"drawsBackground"];
@@ -1227,6 +1304,7 @@ static void setMpvOptionString(mpv_handle *mpv, const char *name, const char *va
         [_webView loadFileURL:controlsURL allowingReadAccessToURL:[controlsURL URLByDeletingLastPathComponent]];
     } else {
         [_webView loadRequest:[NSURLRequest requestWithURL:controlsURL]];
+    }
     }
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(hostViewFrameDidChange:)
@@ -1261,11 +1339,20 @@ static void setMpvOptionString(mpv_handle *mpv, const char *name, const char *va
         }
         return [strongSelf handleMediaKeyEvent:event];
     }];
-    [self activateRemoteCommands];
+    if (!_previewMode) {
+        [self activateRemoteCommands];
+    }
     [self layoutNativeSubviews];
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [self focusControlsWebViewIfNeeded];
-    });
+    if (_previewMode) {
+        NSWindow *window = hostView.window;
+        if (window && previousFirstResponder && window.firstResponder != previousFirstResponder) {
+            [window makeFirstResponder:previousFirstResponder];
+        }
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self focusControlsWebViewIfNeeded];
+        });
+    }
 
     [self startMpvWithSource:sourceUrl
                  headerLines:headerLines
@@ -1288,7 +1375,7 @@ static void setMpvOptionString(mpv_handle *mpv, const char *name, const char *va
 }
 
 - (void)requestFocus {
-    if (!_webView || !_webView.window) {
+    if (_previewMode || !_webView || !_webView.window) {
         return;
     }
     _didFocusControlsWebView = YES;
@@ -1341,6 +1428,104 @@ static void setMpvOptionString(mpv_handle *mpv, const char *name, const char *va
     [_videoView updateMetalLayerLayout];
     [_videoView scheduleRenderUpdate];
     [self requestFocus];
+}
+
+// IPTV preview <-> full player handoff: the running mpv core (and its single provider connection) is kept;
+// only the views move between the preview container and the window content view, and the JVM sink is swapped.
+// All of these run on the main thread; a NULL sink keeps the current one; they are idempotent.
+
+- (void)swapEventSink:(jobject)eventSink eventMethod:(jmethodID)eventMethod {
+    jobject oldSink = _eventSink;
+    _eventSink = eventSink;
+    _eventMethod = eventMethod;
+    // The old global ref is released only after the drain queue (the one off-main sender) is idle.
+    if (_mpvDrainQueue) dispatch_sync(_mpvDrainQueue, ^{});
+    if (oldSink) {
+        BOOL didAttach = NO;
+        JNIEnv *env = [self jniEnvDidAttach:&didAttach];
+        if (env) env->DeleteGlobalRef(oldSink);
+        if (didAttach) _javaVm->DetachCurrentThread();
+    }
+}
+
+- (BOOL)promotePreviewToHostView:(NSView *)newHostView eventSink:(jobject)eventSink eventMethod:(jmethodID)eventMethod {
+    if (!_mpv || !_videoView || !_webView || !newHostView || !newHostView.window) return NO;
+    if (_previewMode) {
+        _previewMode = NO;
+        ((PlayerControlsWebView *)_webView).preview = NO;
+        _previewLoadAt.store(0.0);
+        setLiveTuning(_mpv, YES);
+        NuvioPreviewContainerView *container = _previewContainer;
+        [self reparentSurfaceToHostView:newHostView]; // frame observers, z-order, layout reset, focus (now allowed)
+        container.player = nil;
+        [container removeFromSuperview];
+        _previewContainer = nil;
+        [self activateRemoteCommands];
+        [_webView evaluateJavaScript:@"document.documentElement.classList.remove('preview')" completionHandler:nil];
+        [self syncControls];
+    } else if (_hostView != newHostView) {
+        [self reparentSurfaceToHostView:newHostView];
+    }
+    if (eventSink) [self swapEventSink:eventSink eventMethod:eventMethod];
+    return YES;
+}
+
+- (BOOL)demoteToPreviewInHostView:(NSView *)contentView frame:(NSRect)awtFrame hidden:(BOOL)hidden
+                        eventSink:(jobject)eventSink eventMethod:(jmethodID)eventMethod {
+    if (!_mpv || !_videoView || !_webView || !contentView || !contentView.window) return NO;
+    if (_previewMode) {
+        if (_previewContainer) {
+            _previewContainer.frame = previewFrameInContentView(contentView, awtFrame);
+            _previewContainer.hidden = hidden;
+        }
+    } else {
+        [self endWindowTracking];
+        NSWindow *window = contentView.window;
+        NSView *oldHostView = _hostView;
+        [[NSNotificationCenter defaultCenter] removeObserver:self name:NSViewFrameDidChangeNotification object:oldHostView];
+        [[NSNotificationCenter defaultCenter] removeObserver:self name:NSViewBoundsDidChangeNotification object:oldHostView];
+        NuvioPreviewContainerView *container = [[NuvioPreviewContainerView alloc]
+            initWithFrame:previewFrameInContentView(contentView, awtFrame)];
+        container.player = self;
+        container.wantsLayer = YES;
+        container.layer.masksToBounds = YES;
+        container.hidden = hidden;
+        [contentView addSubview:container];
+        [_videoView removeFromSuperview];
+        [_webView removeFromSuperview];
+        _previewContainer = container;
+        _hostView = container;
+        _hostView.layer.backgroundColor = NSColor.blackColor.CGColor;
+        [_hostView setPostsFrameChangedNotifications:YES];
+        [_hostView setPostsBoundsChangedNotifications:YES];
+        _videoView.frame = container.bounds;
+        [_hostView addSubview:_videoView];
+        _webView.frame = container.bounds;
+        [_hostView addSubview:_webView positioned:NSWindowAbove relativeTo:_videoView];
+        [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(hostViewFrameDidChange:)
+                                                     name:NSViewFrameDidChangeNotification object:_hostView];
+        [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(hostViewBoundsDidChange:)
+                                                     name:NSViewBoundsDidChangeNotification object:_hostView];
+        _previewMode = YES;
+        setLiveTuning(_mpv, NO);
+        ((PlayerControlsWebView *)_webView).preview = YES;
+        _didFocusControlsWebView = NO;
+        _lastAppliedNativeLayoutBounds = NSZeroRect;
+        _lastAppliedNativeLayoutWasLiveResize = NO;
+        _lightweightResizeSettleUntil = 0.0;
+        [self deactivateRemoteCommands];
+        [_webView evaluateJavaScript:@"document.documentElement.classList.add('preview')" completionHandler:nil];
+        // Preview never owns keyboard focus: hand it back to the AWT view if the controls held it.
+        NSResponder *fr = window.firstResponder;
+        if ([fr isKindOfClass:[NSView class]] && [(NSView *)fr isDescendantOf:container]) {
+            [window makeFirstResponder:contentView];
+        }
+        [self layoutNativeSubviews];
+        [_videoView updateMetalLayerLayout];
+        [_videoView scheduleRenderUpdate];
+    }
+    if (eventSink) [self swapEventSink:eventSink eventMethod:eventMethod];
+    return YES;
 }
 
 - (void)layoutControlsWebViewToBounds:(NSRect)bounds immediate:(BOOL)immediate {
@@ -1741,6 +1926,7 @@ static void setMpvOptionString(mpv_handle *mpv, const char *name, const char *va
     setMpvOptionString(_mpv, "input-default-bindings", "yes");
     setMpvOptionString(_mpv, "input-vo-keyboard", "no");
     setMpvOptionString(_mpv, "keep-open", "yes");
+    setMpvOptionString(_mpv, "sub-ass-override", "no");
     setMpvOptionString(_mpv, "volume-max", "200");
     setMpvOptionString(_mpv, "vo", "libmpv");
     setMpvOptionString(_mpv, "ao", "avfoundation,coreaudio,");
@@ -1763,6 +1949,19 @@ static void setMpvOptionString(mpv_handle *mpv, const char *name, const char *va
     setMpvOptionString(_mpv, "hdr-compute-peak", "no");
     setMpvOptionString(_mpv, "dither-depth", "auto");
     setMpvOptionString(_mpv, "demuxer-max-bytes", "150MiB");
+    if (_previewMode) {
+        // Small live preview: start fast. live_start_index=-1 = newest HLS segment (ffmpeg hls demuxer).
+        setMpvOptionString(_mpv, "ytdl", "no");
+        setMpvOptionString(_mpv, "demuxer-lavf-analyzeduration", "0.5");
+        setMpvOptionString(_mpv, "demuxer-lavf-probesize", "500000");
+        setMpvOptionString(_mpv, "demuxer-lavf-o", "live_start_index=-1");
+        setMpvOptionString(_mpv, "hls-bitrate", "min");
+        setMpvOptionString(_mpv, "cache", "yes");
+        setMpvOptionString(_mpv, "demuxer-readahead-secs", "2");
+        setMpvOptionString(_mpv, "cache-pause-initial", "no");
+    } else {
+        setMpvOptionString(_mpv, "cache-pause-wait", "4");
+    }
     setMpvOptionString(
         _mpv,
         "stream-lavf-o",
@@ -1793,6 +1992,7 @@ static void setMpvOptionString(mpv_handle *mpv, const char *name, const char *va
         @throw [NSException exceptionWithName:@"PlayerBridgeError" reason:reason userInfo:nil];
     }
 
+    _previewLoadAt.store(_previewMode ? CACurrentMediaTime() : 0.0);
     std::vector<const char *> command = {"loadfile", sourceUrl.UTF8String};
     std::string loadOptions;
     if (initialPositionMs > 0) {
@@ -1850,6 +2050,11 @@ static void setMpvOptionString(mpv_handle *mpv, const char *name, const char *va
             NSString *mediaTitle = [self stringProperty:"media-title" fallback:@""];
             NSString *gamma = [[self stringProperty:"video-params/gamma" fallback:@""] lowercaseString];
             NSString *primaries = [[self stringProperty:"video-params/primaries" fallback:@""] lowercaseString];
+            int videoW = (int)[self doubleProperty:"video-params/w" fallback:0.0];
+            int videoH = (int)[self doubleProperty:"video-params/h" fallback:0.0];
+            NSString *resolution = (videoW <= 0 && videoH <= 0) ? @""
+                : (videoW >= 3800 || videoH >= 2100) ? @"4K"
+                : [NSString stringWithFormat:@"%dp", videoH];
             [self updateCachedDuration:duration
                               position:position
                         positionReadAt:positionReadAt
@@ -1872,7 +2077,7 @@ static void setMpvOptionString(mpv_handle *mpv, const char *name, const char *va
                                          paused:paused
                                           speed:speed];
                 NSString *script = [NSString stringWithFormat:
-                    @"window.playerUpdate({duration:%0.3f,position:%0.3f,bufferedPosition:%0.3f,volumeLevel:%0.3f,paused:%@,loading:%@,audioTracks:%@,subtitleTracks:%@})",
+                    @"window.playerUpdate({duration:%0.3f,position:%0.3f,bufferedPosition:%0.3f,volumeLevel:%0.3f,paused:%@,loading:%@,audioTracks:%@,subtitleTracks:%@,resolution:\"%@\"})",
                     duration,
                     position,
                     bufferedPosition,
@@ -1880,7 +2085,8 @@ static void setMpvOptionString(mpv_handle *mpv, const char *name, const char *va
                     paused ? @"true" : @"false",
                     loading ? @"true" : @"false",
                     audioTracks,
-                    subtitleTracks];
+                    subtitleTracks,
+                    resolution];
                 [self->_webView evaluateJavaScript:script completionHandler:nil];
             });
         }
@@ -2063,8 +2269,8 @@ static void setMpvOptionString(mpv_handle *mpv, const char *name, const char *va
     NSString *controlsJson = [_pendingControlsJson copy];
     NSString *jsonString = javaScriptStringLiteral(controlsJson);
     NSString *script = [NSString stringWithFormat:
-        @"(function(){if(!window.playerControls)return 'missing';window.playerControls(JSON.parse(%@));return 'applied';})()",
-        jsonString];
+        @"(function(){if(!window.playerControls)return 'missing';document.documentElement.classList.toggle('preview',%@);window.playerControls(JSON.parse(%@));return 'applied';})()",
+        _previewMode ? @"true" : @"false", jsonString]; // preview class is authoritative from native state, idempotent each push
     [_webView evaluateJavaScript:script completionHandler:^(id _Nullable jsResult, NSError * _Nullable error) {
         if (error) {
             return;
@@ -2110,6 +2316,8 @@ static void setMpvOptionString(mpv_handle *mpv, const char *name, const char *va
     [_webView.configuration.userContentController removeScriptMessageHandlerForName:@"player"];
     [_webView removeFromSuperview];
     [_videoView removeFromSuperview];
+    [_previewContainer removeFromSuperview];
+    _previewContainer = nil;
     _webView = nil;
     _videoView = nil;
     _scriptHandler = nil;
@@ -2189,6 +2397,7 @@ static void nuvioMpvWakeup(void *ctx) {
     if (!mpv) return;
     _mpvDrainStopped.store(false);
     mpv_observe_property(mpv, 2, "current-ao", MPV_FORMAT_STRING);
+    mpv_observe_property(mpv, 3, "current-tracks/sub/codec", MPV_FORMAT_STRING);
     mpv_set_wakeup_callback(mpv, nuvioMpvWakeup, (__bridge void *)self);
 }
 
@@ -2209,6 +2418,13 @@ static void nuvioMpvWakeup(void *ctx) {
         mpv_event *event = mpv_wait_event(mpv, 0);
         if (!event || event->event_id == MPV_EVENT_NONE) break;
         switch (event->event_id) {
+            case MPV_EVENT_END_FILE: {
+                const auto *end = static_cast<const mpv_event_end_file *>(event->data);
+                if (end && end->reason == MPV_END_FILE_REASON_ERROR) {
+                    [self sendPlayerEvent:@"mpvEndFileError" value:end->error];
+                }
+                break;
+            }
             case MPV_EVENT_PROPERTY_CHANGE: {
                 mpv_event_property *prop = (mpv_event_property *)event->data;
                 if (event->reply_userdata == 2 && prop && prop->format == MPV_FORMAT_STRING) {
@@ -2222,6 +2438,15 @@ static void nuvioMpvWakeup(void *ctx) {
                         // old softvol drained out of the renderer's queue).
                         [self applyVolumeSplit:_requestedVolumePercent.load()];
                     }
+                } else if (event->reply_userdata == 3) {
+                    [self syncSubtitleTrackOverride];
+                }
+                break;
+            }
+            case MPV_EVENT_PLAYBACK_RESTART: {
+                double at = _previewLoadAt.exchange(0.0);
+                if (_previewMode && at > 0.0) {
+                    [self sendPlayerEvent:@"previewFirstFrame" value:(CACurrentMediaTime() - at) * 1000.0];
                 }
                 break;
             }
@@ -2229,6 +2454,15 @@ static void nuvioMpvWakeup(void *ctx) {
                 break;
         }
     }
+}
+
+// Preview only: switch channel on the same mpv core. loadfile replace closes the old stream first.
+- (void)loadPreviewUrl:(NSString *)url {
+    mpv_handle *mpv = _mpv;
+    if (!mpv || url.length == 0) return;
+    _previewLoadAt.store(CACurrentMediaTime());
+    const char *cmd[] = {"loadfile", url.UTF8String, "replace", NULL};
+    mpv_command_async(mpv, 0, cmd);
 }
 
 - (void)stopMpvEventDrain {
@@ -2545,57 +2779,54 @@ static void nuvioMpvWakeup(void *ctx) {
                                useLibass:(BOOL)useLibass
                                 stripSdh:(BOOL)stripSdh {
     if (!_mpv) return;
-    double size = MAX(18.0, MIN(96.0, fontSize));
-    double scale = 1.0;
+    std::lock_guard<std::mutex> styleLock(_subtitleStyleMutex);
+    double size = MAX(18.0, MIN(120.0, fontSize));
     int64_t position = MAX(0, MIN(150, subPos));
     double outline = MAX(0.0, MIN(8.0, outlineSize));
     NSString *resolvedTextColor = textColor ?: @"#FFFFFFFF";
     NSString *resolvedBackgroundColor = backgroundColor ?: @"#00000000";
     NSString *resolvedOutlineColor = outlineColor ?: @"#FF000000";
 
-    BOOL modeChanged = !_hasAppliedSubtitleStyle || _appliedSubtitleUseLibass != useLibass;
-    BOOL sizeChanged = !_hasAppliedSubtitleStyle || _appliedSubtitleFontSize != size;
-    BOOL positionChanged = !_hasAppliedSubtitleStyle || _appliedSubtitlePosition != position;
-    BOOL boldChanged = !_hasAppliedSubtitleStyle || _appliedSubtitleBold != bold;
-    BOOL textColorChanged = !_hasAppliedSubtitleStyle || ![_appliedSubtitleTextColor isEqualToString:resolvedTextColor];
+    BOOL firstApply = !_hasAppliedSubtitleStyle;
+    BOOL modeChanged = firstApply || _appliedSubtitleUseLibass != useLibass;
+    BOOL sizeChanged = firstApply || _appliedSubtitleFontSize != size;
+    BOOL boldChanged = firstApply || _appliedSubtitleBold != bold;
+    BOOL textColorChanged = firstApply || ![_appliedSubtitleTextColor isEqualToString:resolvedTextColor];
     BOOL backgroundColorChanged =
-        !_hasAppliedSubtitleStyle || ![_appliedSubtitleBackgroundColor isEqualToString:resolvedBackgroundColor];
+        firstApply || ![_appliedSubtitleBackgroundColor isEqualToString:resolvedBackgroundColor];
     BOOL outlineColorChanged =
-        !_hasAppliedSubtitleStyle || ![_appliedSubtitleOutlineColor isEqualToString:resolvedOutlineColor];
-    BOOL outlineSizeChanged = !_hasAppliedSubtitleStyle || _appliedSubtitleOutlineSize != outline;
-    BOOL stripSdhChanged = !_hasAppliedSubtitleStyle || _appliedSubtitleStripSdh != stripSdh;
+        firstApply || ![_appliedSubtitleOutlineColor isEqualToString:resolvedOutlineColor];
+    BOOL outlineSizeChanged = firstApply || _appliedSubtitleOutlineSize != outline;
+    BOOL stripSdhChanged = firstApply || _appliedSubtitleStripSdh != stripSdh;
 
-    if (modeChanged) {
-        [self setStringProperty:"sub-ass-override" value:@"no"];
-    }
-    if (modeChanged) {
-        const char *styleOverridesCommand[] = {"change-list", "sub-ass-style-overrides", "clr", "", NULL};
-        mpv_command(_mpv, styleOverridesCommand);
-    }
-    if (modeChanged || sizeChanged) {
-        mpv_set_property(_mpv, "sub-scale", MPV_FORMAT_DOUBLE, &scale);
+    _appliedSubtitleUseLibass = useLibass;
+    _appliedSubtitleBold = bold;
+    _appliedSubtitleFontSize = size;
+    _appliedSubtitleRawPosition = position;
+    _hasAppliedSubtitleStyle = YES;
+
+    BOOL assModeChanged = [self syncSubtitleTrackOverrideLocked:firstApply];
+
+    if (firstApply || sizeChanged || assModeChanged) {
         mpv_set_property(_mpv, "sub-font-size", MPV_FORMAT_DOUBLE, &size);
-    }
-    if (modeChanged || positionChanged) {
-        mpv_set_property(_mpv, "sub-pos", MPV_FORMAT_INT64, &position);
     }
 
     {
-        if (modeChanged || textColorChanged) {
+        if (modeChanged || assModeChanged || textColorChanged) {
             [self setStringProperty:"sub-color" value:resolvedTextColor];
         }
-        if (modeChanged || backgroundColorChanged) {
+        if (modeChanged || assModeChanged || backgroundColorChanged) {
             [self setStringProperty:"sub-back-color" value:resolvedBackgroundColor];
             [self setStringProperty:"sub-border-style"
                               value:[resolvedBackgroundColor hasPrefix:@"#00"] ? @"outline-and-shadow" : @"background-box"];
         }
-        if (modeChanged || outlineColorChanged) {
+        if (modeChanged || assModeChanged || outlineColorChanged) {
             [self setStringProperty:"sub-outline-color" value:resolvedOutlineColor];
         }
-        if (modeChanged || boldChanged) {
+        if (modeChanged || assModeChanged || boldChanged) {
             [self setStringProperty:"sub-bold" value:bold ? @"yes" : @"no"];
         }
-        if (modeChanged || outlineSizeChanged) {
+        if (modeChanged || assModeChanged || outlineSizeChanged) {
             mpv_set_property(_mpv, "sub-outline-size", MPV_FORMAT_DOUBLE, &outline);
         }
     }
@@ -2604,16 +2835,65 @@ static void nuvioMpvWakeup(void *ctx) {
         [self setStringProperty:"sub-filter-sdh-harder" value:stripSdh ? @"yes" : @"no"];
     }
 
-    _hasAppliedSubtitleStyle = YES;
-    _appliedSubtitleUseLibass = useLibass;
     _appliedSubtitleTextColor = resolvedTextColor;
     _appliedSubtitleBackgroundColor = resolvedBackgroundColor;
     _appliedSubtitleOutlineColor = resolvedOutlineColor;
     _appliedSubtitleOutlineSize = outline;
-    _appliedSubtitleBold = bold;
-    _appliedSubtitleFontSize = size;
-    _appliedSubtitlePosition = position;
     _appliedSubtitleStripSdh = stripSdh;
+}
+
+- (void)syncSubtitleTrackOverride {
+    if (!_mpv) return;
+    std::lock_guard<std::mutex> styleLock(_subtitleStyleMutex);
+    if (!_hasAppliedSubtitleStyle) return;
+    [self syncSubtitleTrackOverrideLocked:NO];
+}
+
+- (BOOL)syncSubtitleTrackOverrideLocked:(BOOL)force {
+    if (!_mpv) return NO;
+    NSString *subCodec = [[[self stringProperty:"current-tracks/sub/codec" fallback:@""]
+        stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] lowercaseString];
+    BOOL isAss = [subCodec isEqualToString:@"ass"] || [subCodec isEqualToString:@"ssa"];
+    double assScale = _appliedSubtitleFontSize / 54.0;
+    NSString *assOverride = !isAss
+        ? @"no"
+        : (!_appliedSubtitleUseLibass ? @"force" : (fabs(assScale - 1.0) <= 0.001 ? @"no" : @"scale"));
+    double effectiveScale = [assOverride isEqualToString:@"scale"] ? assScale : 1.0;
+    int64_t effectivePosition = [assOverride isEqualToString:@"scale"] ? 100 : _appliedSubtitleRawPosition;
+    NSString *styleOverride = [assOverride isEqualToString:@"force"]
+        ? (_appliedSubtitleBold ? @"Bold=1" : @"Bold=0")
+        : @"";
+
+    BOOL overrideChanged = force || ![_appliedSubtitleAssOverride isEqualToString:assOverride];
+    BOOL styleOverrideChanged = force || overrideChanged || ![_appliedSubtitleAssStyleOverride isEqualToString:styleOverride];
+    BOOL scaleChanged = force || _appliedSubtitleScale != effectiveScale;
+    BOOL positionChanged = force || _appliedSubtitlePosition != effectivePosition;
+
+    if (overrideChanged) {
+        [self setStringProperty:"sub-ass-override" value:assOverride];
+    }
+    if (styleOverrideChanged) {
+        const char *styleOverridesCommand[] = {
+            "change-list",
+            "sub-ass-style-overrides",
+            styleOverride.length == 0 ? "clr" : "set",
+            styleOverride.length == 0 ? "" : styleOverride.UTF8String,
+            NULL
+        };
+        mpv_command(_mpv, styleOverridesCommand);
+    }
+    if (scaleChanged) {
+        mpv_set_property(_mpv, "sub-scale", MPV_FORMAT_DOUBLE, &effectiveScale);
+    }
+    if (positionChanged) {
+        mpv_set_property(_mpv, "sub-pos", MPV_FORMAT_INT64, &effectivePosition);
+    }
+
+    _appliedSubtitleAssOverride = assOverride;
+    _appliedSubtitleAssStyleOverride = styleOverride;
+    _appliedSubtitleScale = effectiveScale;
+    _appliedSubtitlePosition = effectivePosition;
+    return overrideChanged;
 }
 
 - (double)doubleProperty:(const char *)name fallback:(double)fallback {
@@ -2723,6 +3003,7 @@ static void nuvioMpvWakeup(void *ctx) {
             @"id": [NSString stringWithFormat:@"%lld", trackId],
             @"label": label ?: @"",
             @"language": language ?: @"",
+            @"codec": codec ?: @"",
             @"selected": @(selected),
             @"forced": @(forced),
         }];
@@ -2752,7 +3033,9 @@ static void nuvioMpvWakeup(void *ctx) {
         ?: ([type isEqualToString:@"sub"]
             ? [NSString stringWithFormat:@"Subtitle %d", index + 1]
             : [NSString stringWithFormat:@"Track %d", index + 1]);
-    NSString *codecName = [self codecDisplayName:codec] ?: [self codecDisplayName:decoderDescription];
+    NSString *codecName = [type isEqualToString:@"sub"]
+        ? nil
+        : ([self codecDisplayName:codec] ?: [self codecDisplayName:decoderDescription]);
     NSString *channelName = [type isEqualToString:@"audio"]
         ? [self channelLayoutNameWithChannels:channels channelCount:channelCount]
         : nil;
@@ -2841,7 +3124,17 @@ static void nuvioMpvWakeup(void *ctx) {
     NSNumber *value = [rawValue isKindOfClass:[NSNumber class]] ? rawValue : nil;
     if ([type isEqualToString:@"controlsReady"]) {
         _controlsWebReady = YES;
+        if (_previewMode) {
+            // Once per page load: controlsReady fires on every (re)load of controls.html.
+            [_webView evaluateJavaScript:@"document.documentElement.classList.add('preview')" completionHandler:nil];
+        }
         [self flushPendingControlsJsonIfReady];
+        [self syncControls];
+        return;
+    }
+    if (_previewMode && [type isEqualToString:@"selectAudioTrack"] && value) {
+        // Preview has no Kotlin controller handling this; value is the mpv track id.
+        [self selectAudioTrackId:(int)llround(value.doubleValue)];
         [self syncControls];
         return;
     }
@@ -2859,6 +3152,10 @@ static void nuvioMpvWakeup(void *ctx) {
         if (_eventSink && _eventMethod) {
             [self sendPlayerEvent:type value:shouldPlay ? 1.0 : 0.0];
         }
+        return;
+    }
+    if (_previewMode && [type isEqualToString:@"toggleFullscreen"]) {
+        [self sendPlayerEvent:@"previewDoubleClick" value:1.0];
         return;
     }
     if ([type isEqualToString:@"toggleFullscreen"]) {
@@ -3219,6 +3516,10 @@ Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_setMacosWindowFull
     });
 }
 
+static jlong createPlayerImpl(JNIEnv *env, jlong hostViewPtr, jstring sourceUrl, jobjectArray headerLines,
+                              jboolean playWhenReady, jlong initialPositionMs, jstring controlsPageUrl,
+                              jint decoderPriority, jobject eventSink, BOOL previewMode, NSRect previewFrame);
+
 extern "C" JNIEXPORT jlong JNICALL
 Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_create(
     JNIEnv *env,
@@ -3233,6 +3534,258 @@ Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_create(
     jboolean nvidiaRtxSuperResolutionEnabled,
     jboolean /*nvidiaRtxHdrEnabled*/,
     jobject eventSink
+) {
+    return createPlayerImpl(env, hostViewPtr, sourceUrl, headerLines, playWhenReady, initialPositionMs,
+                            controlsPageUrl, decoderPriority, eventSink, false, NSZeroRect);
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_createPreview(
+    JNIEnv *env,
+    jobject /* bridge */,
+    jlong hostViewPtr,
+    jstring sourceUrl,
+    jobjectArray headerLines,
+    jboolean playWhenReady,
+    jlong initialPositionMs,
+    jstring controlsPageUrl,
+    jint decoderPriority,
+    jobject eventSink,
+    jdouble x, jdouble y, jdouble w, jdouble h
+) {
+    return createPlayerImpl(env, hostViewPtr, sourceUrl, headerLines, playWhenReady, initialPositionMs,
+                            controlsPageUrl, decoderPriority, eventSink, true, NSMakeRect(x, y, w, h));
+}
+
+// Moves/resizes the preview container(s) under the AWT content view (no player handle needed,
+// so a concurrent dispose cannot leave a dangling pointer).
+extern "C" JNIEXPORT void JNICALL
+Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_setPreviewFrame(
+    JNIEnv * /* env */,
+    jobject /* bridge */,
+    jlong hostViewPtr,
+    jdouble x, jdouble y, jdouble w, jdouble h
+) {
+    NSView *hostView = (__bridge NSView *)(void *)(intptr_t)hostViewPtr;
+    if (!hostView) return;
+    NSRect awtFrame = NSMakeRect(x, y, w, h);
+    runOnMainAsync(^{
+        for (NSView *sub in [hostView.subviews copy]) {
+            if ([sub isKindOfClass:[NuvioPreviewContainerView class]]) {
+                // fullWindow: the AWT content view doesn't autoresize subviews, so track its bounds here.
+                NSRect frame = ((NuvioPreviewContainerView *)sub).fullWindow
+                    ? hostView.bounds : previewFrameInContentView(hostView, awtFrame);
+                if (!NSEqualRects(sub.frame, frame)) sub.frame = frame;
+            }
+        }
+    });
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_setPreviewHidden(
+    JNIEnv * /* env */,
+    jobject /* bridge */,
+    jlong hostViewPtr,
+    jboolean hidden
+) {
+    NSView *hostView = (__bridge NSView *)(void *)(intptr_t)hostViewPtr;
+    if (!hostView) return;
+    BOOL hide = hidden == JNI_TRUE;
+    runOnMainAsync(^{
+        for (NSView *sub in [hostView.subviews copy]) {
+            if ([sub isKindOfClass:[NuvioPreviewContainerView class]]) sub.hidden = hide;
+        }
+    });
+}
+
+static BOOL gPreviewEnteredWindowFullscreen = NO;
+static id gPreviewFsEnterObserver = nil;
+static id gPreviewFsResizeObserver = nil;
+static id gPreviewFsExitObserver = nil;
+
+// Backup for AWT resize events that arrive before the native window has finished resizing.
+static void refitFullWindowPreviews(NSView *hostView) {
+    for (NSView *sub in [hostView.subviews copy]) {
+        if (![sub isKindOfClass:[NuvioPreviewContainerView class]]) continue;
+        if (((NuvioPreviewContainerView *)sub).fullWindow && !NSEqualRects(sub.frame, hostView.bounds)) sub.frame = hostView.bounds;
+    }
+}
+
+static void registerPreviewFullscreenObservers(NSView *hostView) {
+    if (gPreviewFsEnterObserver) return;
+    __weak NSView *weakHost = hostView;
+    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    void (^refit)(NSNotification *) = ^(NSNotification *n) {
+        NSView *host = weakHost;
+        if (host) refitFullWindowPreviews(host);
+    };
+    gPreviewFsEnterObserver = [nc addObserverForName:NSWindowDidEnterFullScreenNotification object:nil
+                                               queue:[NSOperationQueue mainQueue] usingBlock:refit];
+    gPreviewFsResizeObserver = [nc addObserverForName:NSWindowDidResizeNotification object:nil
+                                                queue:[NSOperationQueue mainQueue] usingBlock:refit];
+    // Left macOS fullscreen via the green button: tell the JVM so its state doesn't go stale.
+    gPreviewFsExitObserver = [nc addObserverForName:NSWindowDidExitFullScreenNotification object:nil
+                                              queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
+        NSView *host = weakHost;
+        if (!host || !gPreviewEnteredWindowFullscreen) return;
+        for (NSView *sub in [host.subviews copy]) {
+            if (![sub isKindOfClass:[NuvioPreviewContainerView class]]) continue;
+            NuvioPreviewContainerView *c = (NuvioPreviewContainerView *)sub;
+            if (!c.fullWindow) continue;
+            gPreviewEnteredWindowFullscreen = NO;
+            c.fullWindow = NO;
+            c.autoresizingMask = NSViewNotSizable;
+            [c.player sendPlayerEvent:@"previewExitFullscreen" value:1.0];
+            break;
+        }
+    }];
+}
+
+// In-place fullscreen of the preview: the container covers the whole content view (and follows it
+// through the macOS fullscreen transition); the mpv core and its stream are untouched.
+extern "C" JNIEXPORT void JNICALL
+Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_setPreviewFullWindow(
+    JNIEnv * /* env */,
+    jobject /* bridge */,
+    jlong hostViewPtr,
+    jboolean full,
+    jdouble x, jdouble y, jdouble w, jdouble h
+) {
+    NSView *hostView = (__bridge NSView *)(void *)(intptr_t)hostViewPtr;
+    if (!hostView) return;
+    BOOL wantFull = full == JNI_TRUE;
+    NSRect awtFrame = NSMakeRect(x, y, w, h);
+    runOnMainAsync(^{
+        for (NSView *sub in [hostView.subviews copy]) {
+            if (![sub isKindOfClass:[NuvioPreviewContainerView class]]) continue;
+            NuvioPreviewContainerView *c = (NuvioPreviewContainerView *)sub;
+            c.fullWindow = wantFull;
+            if (wantFull) {
+                c.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+                c.frame = hostView.bounds;
+            } else {
+                c.autoresizingMask = NSViewNotSizable;
+                c.frame = previewFrameInContentView(hostView, awtFrame);
+            }
+        }
+        if (wantFull) registerPreviewFullscreenObservers(hostView);
+        NSWindow *window = hostView.window;
+        if (!window) return;
+        BOOL isFs = (window.styleMask & NSWindowStyleMaskFullScreen) != 0;
+        if (wantFull && !isFs) {
+            gPreviewEnteredWindowFullscreen = YES;
+            [window toggleFullScreen:nil];
+        } else if (!wantFull) {
+            if (gPreviewEnteredWindowFullscreen && isFs) [window toggleFullScreen:nil];
+            gPreviewEnteredWindowFullscreen = NO;
+        }
+    });
+}
+
+// Shared by promote/demote: resolves the sink (null = keep current) to a global ref + method id.
+static BOOL resolveHandoffSink(JNIEnv *env, jobject eventSink, jobject *refOut, jmethodID *methodOut) {
+    *refOut = nullptr;
+    *methodOut = nullptr;
+    if (!eventSink) return YES;
+    jclass sinkClass = env->GetObjectClass(eventSink);
+    jmethodID m = env->GetMethodID(sinkClass, "onPlayerEvent", "(Ljava/lang/String;D)V");
+    env->DeleteLocalRef(sinkClass);
+    if (!m) {
+        throwJavaError(env, @"Native player event sink is missing onPlayerEvent(String, Double).");
+        return NO;
+    }
+    *refOut = env->NewGlobalRef(eventSink);
+    *methodOut = m;
+    return YES;
+}
+
+// Preview -> full in place (see promotePreviewToHostView). `handle` stays valid; null sink keeps the current one.
+extern "C" JNIEXPORT void JNICALL
+Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_promotePreviewToFull(
+    JNIEnv *env, jobject /* bridge */, jlong handle, jlong hostViewPtr, jobject eventSink
+) {
+    NSView *hostView = (__bridge NSView *)(void *)(intptr_t)hostViewPtr;
+    if (handle == 0 || !hostView) {
+        throwJavaError(env, @"Invalid arguments for promotePreviewToFull.");
+        return;
+    }
+    jobject sinkRef; jmethodID method;
+    if (!resolveHandoffSink(env, eventSink, &sinkRef, &method)) return;
+    MpvWebPlayer *player = (__bridge MpvWebPlayer *)(void *)(intptr_t)handle;
+    __block BOOL ok = NO;
+    runOnMainSync(^{
+        @try {
+            ok = [player promotePreviewToHostView:hostView eventSink:sinkRef eventMethod:method];
+        } @catch (NSException *) {
+            ok = NO;
+        }
+        if (ok) {
+            // The preview-fullscreen state belonged to the (now removed) container.
+            gPreviewEnteredWindowFullscreen = NO;
+        }
+    });
+    if (!ok) {
+        if (sinkRef) env->DeleteGlobalRef(sinkRef);
+        throwJavaError(env, @"Preview player could not be promoted.");
+    }
+}
+
+// Full -> preview in place (see demoteToPreviewInHostView); `hidden` keeps the container invisible until
+// the IPTV surface shows it. Idempotent for an already-preview player (re-frames it).
+extern "C" JNIEXPORT void JNICALL
+Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_demoteToPreview(
+    JNIEnv *env, jobject /* bridge */, jlong handle, jlong hostViewPtr, jobject eventSink,
+    jdouble x, jdouble y, jdouble w, jdouble h, jboolean hidden
+) {
+    NSView *hostView = (__bridge NSView *)(void *)(intptr_t)hostViewPtr;
+    if (handle == 0 || !hostView) {
+        throwJavaError(env, @"Invalid arguments for demoteToPreview.");
+        return;
+    }
+    jobject sinkRef; jmethodID method;
+    if (!resolveHandoffSink(env, eventSink, &sinkRef, &method)) return;
+    MpvWebPlayer *player = (__bridge MpvWebPlayer *)(void *)(intptr_t)handle;
+    NSRect frame = NSMakeRect(x, y, w, h);
+    __block BOOL ok = NO;
+    runOnMainSync(^{
+        @try {
+            ok = [player demoteToPreviewInHostView:hostView frame:frame hidden:hidden == JNI_TRUE
+                                         eventSink:sinkRef eventMethod:method];
+        } @catch (NSException *) {
+            ok = NO;
+        }
+    });
+    if (!ok) {
+        if (sinkRef) env->DeleteGlobalRef(sinkRef);
+        throwJavaError(env, @"Player could not be demoted to preview.");
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_loadPreviewUrl(
+    JNIEnv *env,
+    jobject /* bridge */,
+    jlong handle,
+    jstring url
+) {
+    if (handle == 0 || !url) return;
+    MpvWebPlayer *player = (__bridge MpvWebPlayer *)(void *)(intptr_t)handle;
+    NSString *nsUrl = [NSString stringWithUTF8String:jstringToString(env, url).c_str()];
+    [player loadPreviewUrl:nsUrl];
+}
+
+static jlong createPlayerImpl(
+    JNIEnv *env,
+    jlong hostViewPtr,
+    jstring sourceUrl,
+    jobjectArray headerLines,
+    jboolean playWhenReady,
+    jlong initialPositionMs,
+    jstring controlsPageUrl,
+    jint decoderPriority,
+    jobject eventSink,
+    BOOL previewMode,
+    NSRect previewFrame
 ) {
     NSView *hostView = (__bridge NSView *)(void *)(intptr_t)hostViewPtr;
     if (!hostView) {
@@ -3259,7 +3812,7 @@ Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_create(
     }
 
     std::string source = jstringToString(env, sourceUrl);
-    std::string controls = jstringToString(env, controlsPageUrl);
+    std::string controls = controlsPageUrl ? jstringToString(env, controlsPageUrl) : std::string();
     NSArray<NSString *> *headers = jstringArrayToNSArray(env, headerLines);
     __block MpvWebPlayer *player = nil;
     __block NSString *error = nil;
@@ -3275,7 +3828,9 @@ Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_create(
                  decoderPriority:decoderPriority
                           javaVm:javaVm
                        eventSink:eventSinkRef
-                     eventMethod:eventMethod];
+                     eventMethod:eventMethod
+                     previewMode:previewMode
+                    previewFrame:previewFrame];
         } @catch (NSException *exception) {
             error = exception.reason ?: exception.name;
         }

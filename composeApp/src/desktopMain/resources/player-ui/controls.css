@@ -1237,21 +1237,23 @@ button:disabled {
   padding:
     40px
     calc(var(--hp) + env(safe-area-inset-right))
-    120px
+    100px
     calc(var(--hp) + env(safe-area-inset-left));
 }
 
 .pause-kicker {
   color: #b8b8b8;
-  font-size: 18px;
+  font-size: clamp(17px, 1.25vw, 20px);
   line-height: 1.3;
-  font-weight: 500;
+  font-weight: 600;
+  letter-spacing: 0.2px;
 }
 
 .pause-logo {
-  width: min(360px, 62vw);
-  height: 96px;
-  margin-top: 12px;
+  width: min(480px, 35vw);
+  max-height: 160px;
+  height: clamp(120px, 15vh, 160px);
+  margin-top: 14px;
   object-fit: contain;
   object-position: left bottom;
 }
@@ -1265,11 +1267,11 @@ button:disabled {
 }
 
 .pause-title {
-  max-width: 62%;
-  margin-top: 12px;
+  max-width: min(540px, 35vw);
+  margin-top: 14px;
   color: #fff;
-  font-size: max(calc(var(--title) * 1.8), 32px);
-  line-height: 1.08;
+  font-size: clamp(38px, 3.2vw, 54px);
+  line-height: 1.1;
   font-weight: 800;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1279,17 +1281,18 @@ button:disabled {
 }
 
 .pause-episode-info {
-  margin-top: 8px;
-  color: #ccc;
-  font-size: 18px;
-  line-height: 1.3;
+  margin-top: 10px;
+  color: #d1d5db;
+  font-size: clamp(18px, 1.25vw, 21px);
+  line-height: 1.35;
+  font-weight: 500;
 }
 
 .pause-episode-title {
-  max-width: 62%;
+  max-width: min(540px, 35vw);
   margin-top: 12px;
   color: #fff;
-  font-size: 22px;
+  font-size: clamp(24px, 1.8vw, 30px);
   line-height: 1.25;
   font-weight: 700;
   overflow: hidden;
@@ -1300,15 +1303,16 @@ button:disabled {
 }
 
 .pause-description {
-  width: 62%;
+  width: 30%;
+  min-width: min(340px, 100%);
   margin-top: 16px;
   color: #d6d6d6;
-  font-size: 18px;
-  line-height: 24px;
+  font-size: clamp(16px, 1.15vw, 19px);
+  line-height: 26px;
   overflow: hidden;
   text-overflow: ellipsis;
   display: -webkit-box;
-  -webkit-line-clamp: 3;
+  -webkit-line-clamp: 6;
   -webkit-box-orient: vertical;
 }
 
@@ -1892,6 +1896,21 @@ button:disabled {
   box-shadow: 0 0 0 3px var(--theme-focus);
 }
 
+.resolution-label {
+  flex: 0 0 auto;
+  color: var(--theme-control-foreground);
+  opacity: .7;
+  font-size: 12px;
+  line-height: 1;
+  font-weight: 500;
+  white-space: nowrap;
+  text-shadow: 0 2px 12px rgba(0, 0, 0, .7);
+}
+
+.resolution-label[hidden] {
+  display: none;
+}
+
 .time-label {
   flex: 0 0 auto;
   color: var(--theme-control-foreground);
@@ -2058,7 +2077,8 @@ button:disabled {
     transform: translateZ(0) scale(.96);
   }
 
-  .time-label {
+  .time-label,
+  .resolution-label {
     font-size: 18px;
   }
 }
@@ -2439,6 +2459,44 @@ button:disabled {
   display: none;
 }
 
+.subtitle-sync-status {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 8px;
+  color: var(--theme-text-muted);
+  font-size: 13px;
+  line-height: 18px;
+}
+
+.subtitle-sync-status[hidden] {
+  display: none;
+}
+
+.subtitle-sync-status::before {
+  content: "";
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.subtitle-sync-status[data-state="synced"]::before {
+  background: #4caf50;
+}
+
+.subtitle-sync-status[data-state="in_progress"]::before {
+  background: #ffb300;
+}
+
+.subtitle-sync-status[data-state="no_fit"]::before {
+  background: #ab47bc;
+}
+
+.subtitle-sync-status[data-state="failed"]::before {
+  background: #ef5350;
+}
+
 .subtitle-rail-title {
   flex-shrink: 0;
   overflow: hidden;
@@ -2470,6 +2528,13 @@ button:disabled {
   align-items: flex-start;
   gap: 10px;
   min-width: 0;
+}
+
+.style-toggle-section {
+  flex-direction: row;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 12px;
 }
 
 .custom-subtitle-style-controls {
@@ -2857,10 +2922,40 @@ button:disabled {
   color: color-mix(in srgb, var(--theme-on-accent) 90%, transparent);
 }
 
+.subtitle-option-title-row {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
 .subtitle-option-title {
+  flex: 0 1 auto;
+  min-width: 0;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
   color: inherit;
   font-size: 16px;
   line-height: 24px;
+}
+
+.subtitle-format-chip {
+  flex: 0 0 auto;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, .08);
+  color: rgba(255, 255, 255, .78);
+  font-size: 11px;
+  line-height: 14px;
+  white-space: nowrap;
+}
+
+.subtitle-option-row.selected .subtitle-format-chip {
+  background: color-mix(in srgb, var(--theme-on-accent) 14%, transparent);
+  color: color-mix(in srgb, var(--theme-on-accent) 90%, transparent);
 }
 
 .subtitle-option-metadata,
@@ -3743,6 +3838,7 @@ svg {
 }
 
 .autosynced-chip {
+  flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -3761,7 +3857,218 @@ svg {
 }
 
 .subtitle-source-row {
+  min-width: 0;
   display: flex;
   align-items: center;
   gap: 6px;
+}
+
+/* IPTV preview (~400x225): one thin bottom bar. Class added by player_bridge.mm after controlsReady.
+   Visibility reuses .chrome-hidden (opacity fade on .progress / .header-actions / .bottom-gradient). */
+html.preview .top-gradient,
+html.preview .metadata,
+html.preview .chapter-title,
+html.preview .chapter-marks,
+html.preview .time-row,
+html.preview .center-controls,
+html.preview .pause-metadata-overlay,
+html.preview .parental-guide,
+html.preview .skip-prompt,
+html.preview .next-episode-card,
+html.preview .party-pill,
+html.preview .player-toast,
+html.preview .modal-layer:not(#audioModal):not(#subtitleModal),
+html.preview .action-pill .action:not(#toggle):not([data-command="subtitles"]):not([data-command="audio"]),
+html.preview .header-actions .header-button:not(#fullscreenButton) {
+  display: none !important;
+}
+
+html.preview .bottom-gradient {
+  height: 36px;
+  background: linear-gradient(to bottom, rgba(0, 0, 0, 0), rgba(0, 0, 0, .6));
+}
+
+html.preview .progress {
+  left: 0;
+  right: 44px;
+  bottom: 0;
+  height: 36px;
+  padding: 0 0 0 8px;
+  justify-content: center;
+}
+
+html.preview .action-row {
+  margin: 0;
+  gap: 8px;
+  justify-content: flex-start;
+}
+
+html.preview .action-pill {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  overflow: visible;
+}
+
+html.preview .action {
+  width: 28px;
+  min-width: 28px;
+  height: 28px;
+  padding: 0;
+  justify-content: center;
+}
+
+html.preview .action span {
+  display: none;
+}
+
+html.preview .action svg,
+html.preview .volume-control svg {
+  width: 18px;
+  height: 18px;
+}
+
+html.preview .playback-status {
+  margin-left: 0;
+}
+
+html.preview .volume-control {
+  gap: 4px;
+}
+
+html.preview .volume-button {
+  width: 28px;
+  height: 28px;
+  margin: 0;
+  padding: 0;
+}
+
+html.preview .volume-slider {
+  width: 60px;
+}
+
+html.preview .header {
+  top: auto;
+  bottom: 0;
+  left: auto;
+  right: 8px;
+  height: 36px;
+  align-items: center;
+}
+
+html.preview .header-button {
+  width: 28px;
+  height: 28px;
+  background: transparent;
+}
+
+html.preview .header-button svg {
+  width: 18px;
+  height: 18px;
+}
+
+/* Dynamic parts (attributes set in renderChrome from playerUpdate): CC only with subtitle tracks,
+   audio only with 2+ audio tracks, timeline/time only for VOD (duration > 0). */
+html.preview:not([data-has-subs]) .action[data-command="subtitles"],
+html.preview:not([data-multi-audio]) .action[data-command="audio"],
+html.preview:not([data-has-duration]) .scrub,
+html.preview:not([data-has-duration]) .resolution-label,
+html.preview:not([data-has-duration]) .time-label {
+  display: none !important;
+}
+
+html.preview .progress {
+  height: auto;
+  min-height: 36px;
+  right: 0;
+  padding: 0 44px 0 8px;
+}
+
+html.preview .scrub {
+  height: 12px;
+  margin: 0 -36px 0 -8px;
+  width: auto;
+}
+
+html.preview .scrub::-webkit-slider-runnable-track {
+  height: 3px;
+  margin-top: 4.5px;
+}
+
+html.preview .action-row {
+  margin-top: 0;
+  min-height: 32px;
+}
+
+html.preview .resolution-label {
+  margin-left: 6px;
+  font-size: 10px;
+}
+
+html.preview .time-label {
+  margin-left: 6px;
+  font-size: 10px;
+}
+
+/* Audio / subtitle panels inside the ~400x225 box. */
+html.preview .player-rail-modal {
+  padding: 6px 6px 44px;
+  background: rgba(0, 0, 0, .6);
+  align-items: stretch;
+  justify-content: center;
+}
+
+html.preview .player-rail-modal .track-panel,
+html.preview .audio-rail-panel,
+html.preview .subtitle-rail-panel {
+  width: 100% !important;
+  max-width: 100%;
+  max-height: 100%;
+  min-height: 0;
+}
+
+html.preview .player-rail-modal .track-header {
+  padding: 0 0 4px;
+  font-size: 12px;
+  line-height: 16px;
+}
+
+html.preview .subtitle-rails {
+  grid-template-columns: minmax(0, 1fr);
+  overflow: hidden;
+  min-height: 0;
+}
+
+html.preview .subtitle-rail-title,
+html.preview .subtitle-options-rail,
+html.preview .subtitle-style-rail {
+  display: none !important;
+}
+
+html.preview .player-rail-modal .track-list,
+html.preview .audio-rail-panel .track-list {
+  max-height: 100%;
+  gap: 2px;
+  padding: 2px 0;
+  overflow-y: auto;
+}
+
+html.preview .track-row {
+  min-height: 24px;
+  padding: 3px 8px;
+  gap: 8px;
+  border-radius: 6px;
+  font-size: 11px;
+  line-height: 14px;
+}
+
+html.preview .track-row .track-check {
+  width: 12px;
+  height: 12px;
+}
+
+html.preview .audio-track-name,
+html.preview .audio-track-language {
+  font-size: 11px;
+  line-height: 14px;
 }

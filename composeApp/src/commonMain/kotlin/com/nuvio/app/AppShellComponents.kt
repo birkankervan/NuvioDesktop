@@ -1,5 +1,6 @@
 package com.nuvio.app
 
+import com.nuvio.app.features.iptv.IptvScreen
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -35,6 +36,7 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -44,6 +46,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -66,7 +69,6 @@ import androidx.compose.ui.zIndex
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nuvio.app.core.ui.DisintegrationRequest
 import com.nuvio.app.core.ui.LocalNuvioNavBarScrollState
-import com.nuvio.app.core.ui.NuvioLoadingIndicator
 import com.nuvio.app.core.ui.NuvioNavBarScrollState
 import com.nuvio.app.core.ui.NuvioTokens
 import com.nuvio.app.core.ui.nuvio
@@ -91,12 +93,10 @@ import com.nuvio.app.features.profiles.AvatarCatalogItem
 import com.nuvio.app.features.profiles.AvatarRepository
 import com.nuvio.app.features.profiles.MAX_PROFILES
 import com.nuvio.app.features.profiles.NuvioProfile
-import com.nuvio.app.features.profiles.ProfileBackgroundBackdrop
 import com.nuvio.app.features.profiles.ProfileRepository
 import com.nuvio.app.features.profiles.ProfileSwitcherTab
 import com.nuvio.app.features.profiles.SidebarProfileSwitcherStack
 import com.nuvio.app.features.search.SearchScreen
-import com.nuvio.app.features.settings.AppBrandWordmark
 import com.nuvio.app.features.settings.NavBarStyle
 import com.nuvio.app.features.settings.SettingsScreen
 import com.nuvio.app.features.settings.ThemeSettingsRepository
@@ -108,7 +108,6 @@ import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.hazeEffect
 import kotlinx.coroutines.flow.Flow
 import nuvio.composeapp.generated.resources.Res
-import nuvio.composeapp.generated.resources.app_brand_name
 import nuvio.composeapp.generated.resources.compose_nav_home
 import nuvio.composeapp.generated.resources.compose_nav_library
 import nuvio.composeapp.generated.resources.compose_nav_profile
@@ -179,6 +178,7 @@ internal data class AppTabActions(
     val onCloudFilePlay: ((CloudLibraryItem, CloudLibraryFile) -> Unit)? = null,
     val onConnectCloudClick: (() -> Unit)? = null,
     val onDownloadsClick: () -> Unit = {},
+    val onIptvPlay: (title: String, url: String) -> Unit = { _, _ -> },
     val onContinueWatchingClick: ((ContinueWatchingItem) -> Unit)? = null,
     val onContinueWatchingLongPress: ((ContinueWatchingItem) -> Unit)? = null,
     val onSwitchProfile: (() -> Unit)? = null,
@@ -294,6 +294,14 @@ internal fun AppTabHost(
                 )
             }
 
+            AppScreenTab.Iptv -> {
+                IptvScreen(
+                    topChromePadding = state.topChromePadding,
+                    onPlay = actions.onIptvPlay,
+                    modifier = contentModifier,
+                )
+            }
+
             AppScreenTab.Settings -> {
                 SettingsScreen(
                     modifier = contentModifier,
@@ -349,7 +357,9 @@ internal fun TabletFloatingTopBar(
     val hasSettingsDrawer = selectedTab == AppScreenTab.Settings && (windowWidth == null || windowWidth >= 960.dp)
     val supportsScrollFrostedHaze = selectedTab == AppScreenTab.Home || hasSettingsDrawer
     val scrollThreshold = if (selectedTab == AppScreenTab.Settings) 70f else 35f
-    val isScrolledAwayFromTop = scrollState != null && scrollState.totalScrollOffset > scrollThreshold
+    val isScrolledAwayFromTop by remember(scrollState, scrollThreshold) {
+        derivedStateOf { (scrollState?.totalScrollOffset ?: 0f) > scrollThreshold }
+    }
     val isScrolled = supportsScrollFrostedHaze && isScrolledAwayFromTop
     val isFrosted = isScrolled || isHovered || isProfileSwitcherOpen
 
@@ -524,6 +534,7 @@ internal fun TabletFloatingTopBar(
                     TabletTopPillItem(
                         label = stringResource(Res.string.compose_nav_home),
                         selected = selectedTab == AppScreenTab.Home,
+                        focusId = "top_nav_home",
                         onClick = { onTabSelected(AppScreenTab.Home) },
                         labelFraction = labelFraction,
                         pillHeight = pillHeight,
@@ -546,6 +557,7 @@ internal fun TabletFloatingTopBar(
                     TabletTopPillItem(
                         label = stringResource(Res.string.compose_nav_search),
                         selected = selectedTab == AppScreenTab.Search,
+                        focusId = "top_nav_search",
                         onClick = { onTabSelected(AppScreenTab.Search) },
                         labelFraction = labelFraction,
                         pillHeight = pillHeight,
@@ -568,6 +580,7 @@ internal fun TabletFloatingTopBar(
                     TabletTopPillItem(
                         label = stringResource(Res.string.compose_nav_library),
                         selected = selectedTab == AppScreenTab.Library,
+                        focusId = "top_nav_library",
                         onClick = { onTabSelected(AppScreenTab.Library) },
                         labelFraction = labelFraction,
                         pillHeight = pillHeight,
@@ -590,6 +603,7 @@ internal fun TabletFloatingTopBar(
                     TabletTopPillItem(
                         label = stringResource(Res.string.compose_nav_settings),
                         selected = selectedTab == AppScreenTab.Settings,
+                        focusId = "top_nav_settings",
                         onClick = { onTabSelected(AppScreenTab.Settings) },
                         labelFraction = labelFraction,
                         pillHeight = pillHeight,
@@ -624,6 +638,7 @@ internal fun ContinueWatchingItem.isCloudLibraryContinueWatchingItem(): Boolean 
 private fun TabletTopPillItem(
     label: String,
     selected: Boolean,
+    focusId: String,
     onClick: () -> Unit,
     labelFraction: Float = 1f,
     pillHeight: Dp = 38.dp,
@@ -651,7 +666,17 @@ private fun TabletTopPillItem(
         tonalElevation = if (selected) tokens.elevation.raised else tokens.elevation.flat,
         modifier = Modifier
             .height(pillHeight)
-            .clip(itemShape),
+            .clip(itemShape)
+            .controllerFocusable(
+                id = focusId,
+                zone = ControllerFocusZone.Navigation,
+                groupKey = "top_nav",
+                isDefaultFocus = selected,
+                shape = itemShape,
+                cornerRadius = 16.dp,
+                selectLabel = label,
+                onSelect = onClick,
+            ),
     ) {
         Row(
             modifier = Modifier
@@ -686,46 +711,6 @@ private fun TabletTopPillItem(
                 )
             }
         }
-    }
-}
-
-@Composable
-internal fun AppLoadingContent(
-    modifier: Modifier = Modifier,
-) {
-    val tokens = MaterialTheme.nuvio
-    Box(
-        modifier = modifier,
-        contentAlignment = Alignment.Center,
-    ) {
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            AppBrandWordmark(
-                contentDescription = stringResource(Res.string.app_brand_name),
-                modifier = Modifier
-                    .fillMaxWidth(0.48f)
-                    .height(44.dp),
-            )
-            Spacer(modifier = Modifier.height(tokens.spacing.sectionGap))
-            NuvioLoadingIndicator()
-        }
-    }
-}
-
-@Composable
-internal fun AppLaunchOverlay(
-    profile: NuvioProfile?,
-    modifier: Modifier = Modifier,
-) {
-    Box(
-        modifier = modifier.zIndex(NuvioTokens.Z.dialog),
-    ) {
-        ProfileBackgroundBackdrop(
-            profile = profile,
-            modifier = Modifier.fillMaxSize(),
-        )
-        AppLoadingContent(modifier = Modifier.fillMaxSize())
     }
 }
 
@@ -802,6 +787,14 @@ internal fun DesktopHoverSidebar(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
                         onClick = { onProfileStackVisibleChange(!profileStackVisible) },
+                    )
+                    .controllerFocusable(
+                        id = "sidebar_profile_trigger",
+                        zone = ControllerFocusZone.Navigation,
+                        shape = RoundedCornerShape(12.dp),
+                        cornerRadius = 12.dp,
+                        selectLabel = activeProfileName,
+                        onSelect = { onProfileStackVisibleChange(!profileStackVisible) },
                     ),
                 contentAlignment = Alignment.Center,
             ) {
@@ -871,6 +864,20 @@ internal fun DesktopHoverSidebar(
                     Icon(
                         painter = painterResource(Res.drawable.sidebar_library),
                         contentDescription = stringResource(Res.string.compose_nav_library),
+                        modifier = Modifier.size(DesktopSidebarIconSize),
+                        tint = color,
+                    )
+                }
+                DesktopSidebarItem(
+                    id = "sidebar_iptv",
+                    label = "IPTV",
+                    selected = selectedTab == AppScreenTab.Iptv,
+                    expanded = sidebarExpanded,
+                    onClick = { selectTab(AppScreenTab.Iptv) },
+                ) { color ->
+                    Icon(
+                        imageVector = Icons.Filled.PlayArrow,
+                        contentDescription = "IPTV",
                         modifier = Modifier.size(DesktopSidebarIconSize),
                         tint = color,
                     )
