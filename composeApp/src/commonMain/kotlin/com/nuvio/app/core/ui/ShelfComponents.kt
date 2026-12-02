@@ -755,14 +755,13 @@ fun NuvioPosterCard(
             }
 
             if (!ratingText.isNullOrBlank()) {
-                // Watched badge owns TopEnd; move the rating aside instead of stacking.
                 Text(
                     text = "★ $ratingText",
                     style = MaterialTheme.typography.labelMedium,
                     color = Color(0xFFF5C518),
                     maxLines = 1,
                     modifier = Modifier
-                        .align(if (isWatched) Alignment.TopStart else Alignment.TopEnd)
+                        .align(Alignment.TopStart)
                         .padding(NuvioTokens.Space.s6)
                         .background(Color.Black.copy(alpha = 0.72f), RoundedCornerShape(6.dp))
                         .padding(horizontal = 6.dp, vertical = 2.dp),
