@@ -2450,6 +2450,15 @@ static void nuvioMpvWakeup(void *ctx) {
                 }
                 break;
             }
+            case MPV_EVENT_AUDIO_RECONFIG: {
+                // loadfile (channel switch) can bring up a fresh avfoundation renderer at
+                // full volume without current-ao changing; ao-volume would still read the
+                // old level (e.g. 0 = muted icon) while audio plays. Re-apply the request.
+                if (_aoIsAvfoundation.load()) {
+                    [self applyVolumeSplit:_requestedVolumePercent.load()];
+                }
+                break;
+            }
             default:
                 break;
         }
