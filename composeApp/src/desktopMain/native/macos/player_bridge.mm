@@ -1129,10 +1129,10 @@ static void setMpvOptionString(mpv_handle *mpv, const char *name, const char *va
 static void setLiveTuning(mpv_handle *mpv, BOOL full) {
     const char *kv[][2] = {
         {"hls-bitrate", full ? "max" : "min"},
-        {"demuxer-lavf-o", full ? "live_start_index=-3" : "live_start_index=-1"},
         {"cache-pause-initial", full ? "yes" : "no"},
         {"cache-pause-wait", full ? "4" : "1"},
-        {"demuxer-readahead-secs", full ? "10" : "2"}, // must exceed cache-pause-wait or resume never fires
+        // Full player buffers the whole live_start_index=-3 backlog (~30 s of 10 s segments).
+        {"demuxer-readahead-secs", full ? "30" : "2"}, // must exceed cache-pause-wait or resume never fires
     };
     for (auto &p : kv) {
         int rc = mpv_set_property_string(mpv, p[0], p[1]);
@@ -1949,12 +1949,16 @@ static void setLiveTuning(mpv_handle *mpv, BOOL full) {
     setMpvOptionString(_mpv, "hdr-compute-peak", "no");
     setMpvOptionString(_mpv, "dither-depth", "auto");
     setMpvOptionString(_mpv, "demuxer-max-bytes", "150MiB");
+    // Debug aid: `defaults write com.nuvio.media.desktop MpvLogFile /path/mpv.log` turns on mpv's log.
+    NSString *mpvLogFile = [[NSUserDefaults standardUserDefaults] stringForKey:@"MpvLogFile"];
+    if (mpvLogFile.length > 0) setMpvOptionString(_mpv, "log-file", mpvLogFile.UTF8String);
     if (_previewMode) {
-        // Small live preview: start fast. live_start_index=-1 = newest HLS segment (ffmpeg hls demuxer).
+        // Small live preview: start fast. Keep ffmpeg's default live_start_index=-3: starting at the
+        // newest segment (-1) leaves no cushion, so 10 s-segment channels froze at every boundary,
+        // and the core keeps that start point when it is handed to the full player.
         setMpvOptionString(_mpv, "ytdl", "no");
         setMpvOptionString(_mpv, "demuxer-lavf-analyzeduration", "0.5");
         setMpvOptionString(_mpv, "demuxer-lavf-probesize", "500000");
-        setMpvOptionString(_mpv, "demuxer-lavf-o", "live_start_index=-1");
         setMpvOptionString(_mpv, "hls-bitrate", "min");
         setMpvOptionString(_mpv, "cache", "yes");
         setMpvOptionString(_mpv, "demuxer-readahead-secs", "2");
