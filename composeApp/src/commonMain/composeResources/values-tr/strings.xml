@@ -2598,4 +2598,20 @@ Bu özelliği tamamen kendi sorumluluğunuzda kullanırsınız. P2P istediğiniz
     <string name="library_watched_filter_watched">İzlendi</string>
     <string name="library_watched_filter_unwatched">İzlenmemiş</string>
     <string name="subtitle_outline_width">Dış çizgi genişliği</string>
+    <string name="explore_title">Keşfet+</string>
+    <string name="explore_open">Keşfet+\'ı aç</string>
+    <string name="explore_any">Hepsi</string>
+    <string name="explore_min_rating">En az</string>
+    <string name="explore_max_rating">En çok</string>
+    <string name="explore_mode">Sıralama</string>
+    <string name="explore_mode_browse">Popüler</string>
+    <string name="explore_mode_top">En çok oylanan</string>
+    <string name="explore_mode_random">Rastgele</string>
+    <string name="explore_shuffle">Karıştır</string>
+    <string name="explore_erotic">Erotik</string>
+    <string name="explore_kids">Çocuk</string>
+    <string name="explore_empty_title">Yapım bulunamadı</string>
+    <string name="explore_empty_message">Daha az tür seçin ya da puan aralığını genişletin.</string>
+    <string name="explore_failed_title">Yapımlar yüklenemedi</string>
+    <string name="explore_failed_message">TMDB yanıt vermedi. Bağlantınızı kontrol edip tekrar deneyin.</string>
 </resources>

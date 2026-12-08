@@ -17,6 +17,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Casino
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -84,6 +85,8 @@ import nuvio.composeapp.generated.resources.home_empty_no_sources_title
 import nuvio.composeapp.generated.resources.search_empty_no_sources_message
 import nuvio.composeapp.generated.resources.compose_search_clear
 import nuvio.composeapp.generated.resources.compose_search_discover_title
+import nuvio.composeapp.generated.resources.explore_open
+import nuvio.composeapp.generated.resources.explore_title
 import nuvio.composeapp.generated.resources.compose_search_empty_failed_message
 import nuvio.composeapp.generated.resources.compose_search_empty_failed_title
 import nuvio.composeapp.generated.resources.compose_search_empty_no_results_message
@@ -136,6 +139,11 @@ fun SearchScreen(
     val addonsUiState by AddonRepository.uiState.collectAsStateWithLifecycle()
     val uiState by SearchRepository.uiState.collectAsStateWithLifecycle()
     val discoverUiState by SearchRepository.discoverUiState.collectAsStateWithLifecycle()
+    val exploreUiState by ExploreRepository.uiState.collectAsStateWithLifecycle()
+    var exploreMode by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(exploreMode) {
+        if (exploreMode) ExploreRepository.ensureLoaded()
+    }
     val homeCatalogSettingsUiState by remember {
         HomeCatalogSettingsRepository.snapshot()
         HomeCatalogSettingsRepository.uiState
@@ -201,6 +209,18 @@ fun SearchScreen(
             }
     }
 
+    ScreenActivityEffect(listState, query, exploreMode, exploreUiState.nextPage, exploreUiState.isLoading) { screenActive ->
+        if (!screenActive || query.isNotBlank() || !exploreMode) return@ScreenActivityEffect
+        snapshotFlow { listState.layoutInfo }
+            .map { layoutInfo ->
+                val lastVisible = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+                lastVisible >= layoutInfo.totalItemsCount - 4
+            }
+            .distinctUntilChanged()
+            .filter { it && exploreUiState.nextPage != null && !exploreUiState.isLoading }
+            .collect { ExploreRepository.loadMore() }
+    }
+
     ScreenActivityEffect(query, lastRequestedQuery, uiState.isLoading, uiState.sections) { screenActive ->
         if (!screenActive) return@ScreenActivityEffect
         val normalizedQuery = query.trim()
@@ -263,6 +283,7 @@ fun SearchScreen(
         }
         val headerTitle = when {
             query.isNotBlank() -> stringResource(Res.string.compose_nav_search)
+            discoverInFocus && exploreMode -> stringResource(Res.string.explore_title)
             discoverInFocus -> stringResource(Res.string.compose_search_discover_title)
             else -> stringResource(Res.string.compose_nav_search)
         }
@@ -325,7 +346,19 @@ fun SearchScreen(
                                     }
                                 }
                             } else {
-                                null
+                                {
+                                    IconButton(onClick = { exploreMode = !exploreMode }) {
+                                        Icon(
+                                            imageVector = Icons.Default.Casino,
+                                            contentDescription = stringResource(Res.string.explore_open),
+                                            tint = if (exploreMode) {
+                                                MaterialTheme.colorScheme.primary
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                            },
+                                        )
+                                    }
+                                }
                             },
                         )
                     }
@@ -345,6 +378,16 @@ fun SearchScreen(
                     )
                 }
             }
+            if (exploreMode) {
+                exploreContent(
+                    state = exploreUiState,
+                    columns = discoverColumns,
+                    watchedKeys = watchedUiState.watchedKeys,
+                    fullyWatchedSeriesKeys = fullyWatchedSeriesKeys,
+                    onPosterClick = onPosterClick,
+                    onPosterLongClick = onPosterLongClick,
+                )
+            } else {
                 discoverContent(
                     state = discoverUiState,
                     isSourceLoading = addonManifestsLoading,
@@ -369,6 +412,7 @@ fun SearchScreen(
                     onPosterClick = onPosterClick,
                     onPosterLongClick = onPosterLongClick,
                 )
+            }
             } else {
                 val normalizedQuery = query.trim()
                 val isWaitingForSearch = normalizedQuery.isNotBlank() && lastRequestedQuery != normalizedQuery

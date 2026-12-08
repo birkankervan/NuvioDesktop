@@ -2697,4 +2697,20 @@
     <string name="window_menu_window">Window</string>
     <string name="window_menu_close">Close Window</string>
     <string name="window_menu_minimize">Minimize</string>
+    <string name="explore_title">Discover+</string>
+    <string name="explore_open">Open Discover+</string>
+    <string name="explore_any">Any</string>
+    <string name="explore_min_rating">Min</string>
+    <string name="explore_max_rating">Max</string>
+    <string name="explore_mode">Sort</string>
+    <string name="explore_mode_browse">Popular</string>
+    <string name="explore_mode_top">Most voted</string>
+    <string name="explore_mode_random">Random</string>
+    <string name="explore_shuffle">Shuffle</string>
+    <string name="explore_erotic">Erotic</string>
+    <string name="explore_kids">Kids</string>
+    <string name="explore_empty_title">No titles</string>
+    <string name="explore_empty_message">Try fewer genres or a wider rating range.</string>
+    <string name="explore_failed_title">Couldn\'t load titles</string>
+    <string name="explore_failed_message">TMDB did not respond. Check your connection and try again.</string>
 </resources>
