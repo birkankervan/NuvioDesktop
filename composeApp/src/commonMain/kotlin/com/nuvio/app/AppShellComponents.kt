@@ -82,6 +82,7 @@ import com.nuvio.app.features.cloud.CloudLibraryItem
 import com.nuvio.app.features.home.HomeCatalogSection
 import com.nuvio.app.features.home.HomeScreen
 import com.nuvio.app.features.home.MetaPreview
+import com.nuvio.app.features.home.ProvideHomePrefetch
 import com.nuvio.app.features.library.LibraryItem
 import com.nuvio.app.features.library.LibraryScreen
 import com.nuvio.app.features.library.LibrarySection
@@ -179,11 +180,13 @@ internal data class AppTabActions(
     val onConnectCloudClick: (() -> Unit)? = null,
     val onDownloadsClick: () -> Unit = {},
     val onIptvPlay: (title: String, url: String) -> Unit = { _, _ -> },
+    val onCalendarClick: () -> Unit = {},
     val onContinueWatchingClick: ((ContinueWatchingItem) -> Unit)? = null,
     val onContinueWatchingLongPress: ((ContinueWatchingItem) -> Unit)? = null,
     val onSwitchProfile: (() -> Unit)? = null,
     val onSettingsPageClick: ((pageName: String, title: String) -> Unit)? = null,
     val onHomescreenSettingsClick: () -> Unit = {},
+    val onCatalogsSettingsClick: () -> Unit = {},
     val onMetaScreenSettingsClick: () -> Unit = {},
     val onContinueWatchingSettingsClick: () -> Unit = {},
     val onAddonsSettingsClick: () -> Unit = {},
@@ -247,20 +250,22 @@ internal fun AppTabHost(
         when (tab) {
             AppScreenTab.Home -> {
                 key(state.homeContentGeneration) {
-                    HomeScreen(
-                        modifier = contentModifier,
-                        topChromePadding = state.topChromePadding,
-                        animateCollectionGifs = state.tabsRouteActiveState.value && selectedTab == AppScreenTab.Home,
-                        scrollToTopRequests = requests.homeScrollToTopRequests,
-                        onCatalogClick = actions.onCatalogClick,
-                        onPosterClick = actions.onPosterClick,
-                        onPosterLongClick = actions.onPosterLongClick,
-                        onContinueWatchingClick = actions.onContinueWatchingClick,
-                        onContinueWatchingLongPress = actions.onContinueWatchingLongPress,
-                        continueWatchingDisintegrationRequest = state.continueWatchingDisintegrationRequest,
-                        onFolderClick = actions.onFolderClick,
-                        onFirstCatalogRendered = actions.onInitialHomeContentRendered,
-                    )
+                    ProvideHomePrefetch {
+                        HomeScreen(
+                            modifier = contentModifier,
+                            topChromePadding = state.topChromePadding,
+                            animateCollectionGifs = state.tabsRouteActiveState.value && selectedTab == AppScreenTab.Home,
+                            scrollToTopRequests = requests.homeScrollToTopRequests,
+                            onCatalogClick = actions.onCatalogClick,
+                            onPosterClick = actions.onPosterClick,
+                            onPosterLongClick = actions.onPosterLongClick,
+                            onContinueWatchingClick = actions.onContinueWatchingClick,
+                            onContinueWatchingLongPress = actions.onContinueWatchingLongPress,
+                            continueWatchingDisintegrationRequest = state.continueWatchingDisintegrationRequest,
+                            onFolderClick = actions.onFolderClick,
+                            onInitialContentRendered = actions.onInitialHomeContentRendered,
+                        )
+                    }
                 }
             }
 
@@ -290,6 +295,7 @@ internal fun AppTabHost(
                     onPreviewClick = actions.onPosterClick,
                     onPreviewLongClick = actions.onPosterLongClick,
                     onDownloadsClick = actions.onDownloadsClick,
+                    onCalendarClick = actions.onCalendarClick,
                     disintegrationRequest = state.libraryDisintegrationRequest,
                 )
             }
@@ -314,6 +320,7 @@ internal fun AppTabHost(
                     onNavigatePage = actions.onSettingsPageClick,
                     onSwitchProfile = actions.onSwitchProfile,
                     onHomescreenClick = actions.onHomescreenSettingsClick,
+                    onCatalogsClick = actions.onCatalogsSettingsClick,
                     onMetaScreenClick = actions.onMetaScreenSettingsClick,
                     onContinueWatchingClick = actions.onContinueWatchingSettingsClick,
                     onAddonsClick = actions.onAddonsSettingsClick,
@@ -722,6 +729,7 @@ internal fun DesktopHoverSidebar(
     onAddProfileRequested: () -> Unit,
     sidebarExpanded: Boolean = false,
     sidebarWidth: Dp = DesktopSidebarCollapsedWidth,
+    backgroundAlpha: Float = 1f,
     hoverSource: MutableInteractionSource = remember { MutableInteractionSource() },
     profileStackVisible: Boolean = false,
     onProfileStackVisibleChange: (Boolean) -> Unit = {},
@@ -746,7 +754,7 @@ internal fun DesktopHoverSidebar(
             .fillMaxHeight()
             .hoverable(hoverSource)
             .zIndex(NuvioTokens.Z.navigation),
-        color = tokens.colors.background,
+        color = tokens.colors.background.copy(alpha = backgroundAlpha),
         contentColor = tokens.colors.textPrimary,
     ) {
         BoxWithConstraints(
@@ -979,6 +987,7 @@ private fun DesktopSidebarItem(
         modifier = Modifier
             .fillMaxWidth()
             .height(DesktopSidebarItemHeight)
+            .padding(horizontal = 6.dp, vertical = 4.dp)
             .controllerFocusable(
                 id = id,
                 zone = ControllerFocusZone.Navigation,
@@ -988,8 +997,7 @@ private fun DesktopSidebarItem(
                 scaleOnFocus = 1.03f,
                 selectLabel = label,
                 onSelect = onClick,
-            )
-            .padding(horizontal = 6.dp, vertical = 4.dp),
+            ),
         color = Color.Transparent,
         shape = RoundedCornerShape(16.dp),
     ) {

@@ -27,7 +27,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.HorizontalDivider
@@ -69,10 +68,12 @@ import com.nuvio.app.core.ui.nuvioContentEntry
 import com.nuvio.app.core.ui.AppTheme
 import com.nuvio.app.core.ui.LocalNuvioBottomNavigationOverlayPadding
 import com.nuvio.app.core.ui.NuvioDesktopVerticalScrollbar
+import com.nuvio.app.core.ui.NuvioReorderableLazyColumn
 import com.nuvio.app.core.ui.NuvioScreen
 import com.nuvio.app.core.ui.NuvioScreenHeader
 import com.nuvio.app.core.ui.PlatformBackHandler
 import com.nuvio.app.core.ui.isLiquidGlassNativeTabBarSupported
+import com.nuvio.app.features.addons.AddonListRow
 import com.nuvio.app.features.addons.AddonRepository
 import com.nuvio.app.features.details.MetaScreenSettingsRepository
 import com.nuvio.app.features.details.MetaScreenSettingsUiState
@@ -83,6 +84,7 @@ import com.nuvio.app.features.addons.enabledAddons
 import com.nuvio.app.features.addons.firstEnabledManifestError
 import com.nuvio.app.features.addons.hasPendingEnabledManifests
 import com.nuvio.app.features.addons.isWaitingForFirstEnabledManifest
+import com.nuvio.app.features.addons.rememberAddonListRows
 import com.nuvio.app.features.debrid.DebridSettings
 import com.nuvio.app.features.debrid.DebridSettingsRepository
 import com.nuvio.app.features.home.HomeCatalogSettingsItem
@@ -136,6 +138,7 @@ private fun SettingsPage.isEnabledByPolicy(): Boolean =
         SettingsPage.PlaybackP2p -> P2pSettingsRepository.isVisible
         SettingsPage.Usenet, SettingsPage.UsenetSorting, SettingsPage.UsenetDiagnostics, SettingsPage.UsenetStats ->
             UsenetRepository.isSupported
+        SettingsPage.PlaybackPlayer -> playerSelectionAvailable
         SettingsPage.PlaybackBuffer -> !isIos && !isDesktop
         SettingsPage.Notifications -> AppFeaturePolicy.notificationsEnabled
         else -> true
@@ -165,6 +168,7 @@ fun SettingsScreen(
     showInternalHeader: Boolean = true,
     onSwitchProfile: (() -> Unit)? = null,
     onHomescreenClick: () -> Unit = {},
+    onCatalogsClick: () -> Unit = {},
     onMetaScreenClick: () -> Unit = {},
     onContinueWatchingClick: () -> Unit = {},
     onAddonsClick: () -> Unit = {},
@@ -247,6 +251,7 @@ fun SettingsScreen(
             HomeCatalogSettingsRepository.uiState
         }.collectAsStateWithLifecycle()
         val collections by CollectionRepository.collections.collectAsStateWithLifecycle()
+        val addonListRows = rememberAddonListRows()
         val metaScreenSettingsUiState by remember {
             MetaScreenSettingsRepository.ensureLoaded()
             MetaScreenSettingsRepository.uiState
@@ -297,7 +302,14 @@ fun SettingsScreen(
                 .takeIf { it.isEnabledByPolicy() }
                 ?: SettingsPage.Root
         }
-        val previousPage = page.previousPage()
+        var searchQuery by rememberSaveable { mutableStateOf("") }
+        var searchResultPage by rememberSaveable { mutableStateOf<String?>(null) }
+        val searching = isDesktop && page == SettingsPage.Root && searchQuery.isNotEmpty()
+        val previousPage = if (isDesktop && searchQuery.isNotEmpty() && page.name == searchResultPage) {
+            SettingsPage.Root
+        } else {
+            page.previousPage()
+        }
 
         // Settings sub-pages are Compose-driven; seed a focus target so arrows/Return work right
         // after opening a page (previously there was no ring and Return did nothing).
@@ -315,6 +327,7 @@ fun SettingsScreen(
             if (!targetPage.isEnabledByPolicy()) return
             val externalNavigator = onNavigatePage
             if (externalNavigator == null) {
+                if (searching && targetPage != SettingsPage.Root) searchResultPage = targetPage.name
                 currentPage = targetPage.name
                 return
             }
@@ -329,6 +342,10 @@ fun SettingsScreen(
         }
 
         fun navigateBack() {
+            if (searching) {
+                searchQuery = ""
+                return
+            }
             val parentPage = previousPage ?: return
             if (onNavigatePage != null && onExternalBack != null) {
                 onExternalBack()
@@ -341,6 +358,11 @@ fun SettingsScreen(
             { openPage(SettingsPage.Homescreen) }
         } else {
             onHomescreenClick
+        }
+        val openCatalogs = if (onNavigatePage != null) {
+            { openPage(SettingsPage.Catalogs) }
+        } else {
+            onCatalogsClick
         }
         val openMetaScreen = if (onNavigatePage != null) {
             { openPage(SettingsPage.MetaScreen) }
@@ -384,11 +406,10 @@ fun SettingsScreen(
             }
         }
 
-        ScreenActivityEffect(rootActionRequests, rootActionsEnabled, page) { active ->
+        ScreenActivityEffect(rootActionRequests, rootActionsEnabled, page, searching) { active ->
             if (!active || !rootActionsEnabled) return@ScreenActivityEffect
             rootActionRequests.collect {
-                val pageToOpen = page.previousPage()
-                if (pageToOpen != null) {
+                if (previousPage != null || searching) {
                     navigateBack()
                 } else {
                     scrollToTopRequests.tryEmit(Unit)
@@ -412,7 +433,8 @@ fun SettingsScreen(
         // stack (the row focus otherwise kept an older registration active).
         key(page) {
             PlatformBackHandler(
-                enabled = screenActive && previousPage != null && (rootActionsEnabled || onExternalBack != null),
+                enabled = screenActive && isSelectedTab && (previousPage != null || searching) &&
+                    (rootActionsEnabled || onExternalBack != null),
                 onBack = ::navigateBack,
             )
         }
@@ -424,6 +446,8 @@ fun SettingsScreen(
                         page = page,
                         topChromePadding = topChromePadding,
                         scrollToTopRequests = scrollToTopRequests,
+                        settingsSearchQuery = searchQuery,
+                        onSearchQueryChange = { searchQuery = it },
                         onPageChange = ::openPage,
                         onNavigateBack = ::navigateBack,
                         showInternalHeader = showInternalHeader,
@@ -450,9 +474,11 @@ fun SettingsScreen(
                         homescreenHeroEnabled = homescreenSettingsUiState.heroEnabled,
                         homescreenShowCatalogType = homescreenSettingsUiState.showCatalogType,
                         homescreenHideUnreleasedContent = homescreenSettingsUiState.hideUnreleasedContent,
+                        homescreenFollowAddonsOrder = homescreenSettingsUiState.followAddonsOrder,
                         homescreenItems = homescreenSettingsUiState.items,
                         homescreenCatalogLoading = addonManifestsLoading,
                         homescreenCatalogErrorMessage = addonManifestErrorMessage,
+                        addonListRows = addonListRows,
                         metaScreenSettingsUiState = metaScreenSettingsUiState,
                         continueWatchingPreferencesUiState = continueWatchingPreferencesUiState,
                         posterCardStyleUiState = posterCardStyleUiState,
@@ -470,6 +496,8 @@ fun SettingsScreen(
                         isTabletLayout = maxWidth >= 768.dp,
                         topChromePadding = topChromePadding,
                         scrollToTopRequests = scrollToTopRequests,
+                        settingsSearchQuery = searchQuery,
+                        onSearchQueryChange = { searchQuery = it },
                         onPageChange = ::openPage,
                         onNavigateBack = ::navigateBack,
                         showInternalHeader = showInternalHeader,
@@ -496,14 +524,17 @@ fun SettingsScreen(
                         homescreenHeroEnabled = homescreenSettingsUiState.heroEnabled,
                         homescreenShowCatalogType = homescreenSettingsUiState.showCatalogType,
                         homescreenHideUnreleasedContent = homescreenSettingsUiState.hideUnreleasedContent,
+                        homescreenFollowAddonsOrder = homescreenSettingsUiState.followAddonsOrder,
                         homescreenItems = homescreenSettingsUiState.items,
                         homescreenCatalogLoading = addonManifestsLoading,
                         homescreenCatalogErrorMessage = addonManifestErrorMessage,
+                        addonListRows = addonListRows,
                         metaScreenSettingsUiState = metaScreenSettingsUiState,
                         continueWatchingPreferencesUiState = continueWatchingPreferencesUiState,
                         posterCardStyleUiState = posterCardStyleUiState,
                         onSwitchProfile = onSwitchProfile,
                         onHomescreenClick = openHomescreen,
+                        onCatalogsClick = openCatalogs,
                         onMetaScreenClick = openMetaScreen,
                         onContinueWatchingClick = openContinueWatching,
                         onAddonsClick = openAddons,
@@ -528,6 +559,8 @@ private fun MobileSettingsScreen(
     isTabletLayout: Boolean = false,
     topChromePadding: Dp? = null,
     scrollToTopRequests: Flow<Unit>,
+    settingsSearchQuery: String,
+    onSearchQueryChange: (String) -> Unit,
     onPageChange: (SettingsPage) -> Unit,
     onNavigateBack: () -> Unit,
     showInternalHeader: Boolean,
@@ -554,14 +587,17 @@ private fun MobileSettingsScreen(
     homescreenHeroEnabled: Boolean,
     homescreenShowCatalogType: Boolean,
     homescreenHideUnreleasedContent: Boolean,
+    homescreenFollowAddonsOrder: Boolean,
     homescreenItems: List<HomeCatalogSettingsItem>,
     homescreenCatalogLoading: Boolean,
     homescreenCatalogErrorMessage: String?,
+    addonListRows: List<AddonListRow>,
     metaScreenSettingsUiState: MetaScreenSettingsUiState,
     continueWatchingPreferencesUiState: ContinueWatchingPreferencesUiState,
     posterCardStyleUiState: PosterCardStyleUiState,
     onSwitchProfile: (() -> Unit)? = null,
     onHomescreenClick: () -> Unit = {},
+    onCatalogsClick: () -> Unit = {},
     onMetaScreenClick: () -> Unit = {},
     onContinueWatchingClick: () -> Unit = {},
     onAddonsClick: () -> Unit = {},
@@ -576,8 +612,7 @@ private fun MobileSettingsScreen(
 ) {
     val saveableStateHolder = rememberSaveableStateHolder()
     saveableStateHolder.SaveableStateProvider(page.name) {
-        var settingsSearchQuery by rememberSaveable { mutableStateOf("") }
-        var rootSearchVisible by rememberSaveable { mutableStateOf(false) }
+        var rootSearchVisible by rememberSaveable { mutableStateOf(isDesktop) }
         var rootSearchRevealAnimating by rememberSaveable { mutableStateOf(false) }
         val listState = rememberLazyListState()
         ScreenActivityEffect(listState) { screenActive ->
@@ -616,6 +651,7 @@ private fun MobileSettingsScreen(
                         }
                     }
                     SettingsPage.Homescreen -> onHomescreenClick()
+                    SettingsPage.Catalogs -> onCatalogsClick()
                     SettingsPage.MetaScreen -> onMetaScreenClick()
                     else -> onPageChange(target.page)
                 }
@@ -643,6 +679,7 @@ private fun MobileSettingsScreen(
             modifier = Modifier.nestedScroll(rootSearchRevealConnection),
             topPadding = if (topChromePadding != null) 0.dp else null,
             listState = listState,
+            onReorder = ::moveSettingsListRow,
         ) {
             if (showInternalHeader) {
                 stickyHeader {
@@ -678,7 +715,7 @@ private fun MobileSettingsScreen(
                         isTablet = false,
                         showSearchField = rootSearchVisible,
                         animateSearchField = rootSearchRevealAnimating,
-                        onQueryChange = { settingsSearchQuery = it },
+                        onQueryChange = onSearchQueryChange,
                         onTargetClick = { openSearchTarget(it) },
                     )
                     if (settingsSearchQuery.isBlank()) {
@@ -738,7 +775,6 @@ private fun MobileSettingsScreen(
                     onHomescreenClick = onHomescreenClick,
                     onMetaScreenClick = onMetaScreenClick,
                     onStreamsClick = { onPageChange(SettingsPage.Streams) },
-                    onCollectionsClick = onCollectionsClick,
                     onContinueWatchingClick = onContinueWatchingClick,
                     onPosterCustomizationClick = { onPageChange(SettingsPage.PosterCustomization) },
                     onHoverPreviewClick = { onPageChange(SettingsPage.HoverPreview) },
@@ -770,6 +806,7 @@ private fun MobileSettingsScreen(
                     upNextFromFurthestEpisode = continueWatchingPreferencesUiState.upNextFromFurthestEpisode,
                     useEpisodeThumbnails = continueWatchingPreferencesUiState.useEpisodeThumbnails,
                     showUnairedNextUp = continueWatchingPreferencesUiState.showUnairedNextUp,
+                    showPremieresInCw = continueWatchingPreferencesUiState.showPremieresInCw,
                     blurNextUp = continueWatchingPreferencesUiState.blurNextUp,
                     showResumePromptOnLaunch = continueWatchingPreferencesUiState.showResumePromptOnLaunch,
                     sortMode = continueWatchingPreferencesUiState.sortMode,
@@ -785,6 +822,8 @@ private fun MobileSettingsScreen(
                     onAddonsClick = onAddonsClick,
                     onPluginsClick = onPluginsClick,
                     onMediaServersClick = { onPageChange(SettingsPage.MediaServers) },
+                    onCatalogsClick = onCatalogsClick,
+                    onCollectionsClick = onCollectionsClick,
                 )
                 SettingsPage.Usenet -> usenetSettingsContent(
                     isTablet = false,
@@ -795,7 +834,7 @@ private fun MobileSettingsScreen(
                 SettingsPage.UsenetSorting -> usenetSortingContent(isTablet = false)
                 SettingsPage.UsenetDiagnostics -> usenetDiagnosticsContent(isTablet = false)
                 SettingsPage.UsenetStats -> usenetStatsContent(isTablet = false)
-                SettingsPage.Addons -> addonsSettingsContent()
+                SettingsPage.Addons -> addonsSettingsContent(addonListRows)
                 SettingsPage.MediaServers -> mediaServersSettingsContent(
                     isTablet = false,
                     onServerClick = { onPageChange(SettingsPage.MediaServer) },
@@ -804,12 +843,17 @@ private fun MobileSettingsScreen(
                     isTablet = false,
                     onBack = onNavigateBack,
                 )
-                SettingsPage.Plugins -> if (AppFeaturePolicy.pluginsEnabled) pluginsSettingsContent() else addonsSettingsContent()
+                SettingsPage.Plugins -> if (AppFeaturePolicy.pluginsEnabled) pluginsSettingsContent() else addonsSettingsContent(addonListRows)
                 SettingsPage.Homescreen -> homescreenSettingsContent(
                     isTablet = false,
                     heroEnabled = homescreenHeroEnabled,
                     showCatalogType = homescreenShowCatalogType,
                     hideUnreleasedContent = homescreenHideUnreleasedContent,
+                    items = homescreenItems,
+                )
+                SettingsPage.Catalogs -> catalogsSettingsContent(
+                    isTablet = false,
+                    followAddonsOrder = homescreenFollowAddonsOrder,
                     items = homescreenItems,
                     isCatalogLoading = homescreenCatalogLoading,
                     catalogErrorMessage = homescreenCatalogErrorMessage,
@@ -898,6 +942,8 @@ private fun TabletSettingsScreen(
     page: SettingsPage,
     topChromePadding: Dp? = null,
     scrollToTopRequests: Flow<Unit>,
+    settingsSearchQuery: String,
+    onSearchQueryChange: (String) -> Unit,
     onPageChange: (SettingsPage) -> Unit,
     onNavigateBack: () -> Unit,
     showInternalHeader: Boolean,
@@ -924,9 +970,11 @@ private fun TabletSettingsScreen(
     homescreenHeroEnabled: Boolean,
     homescreenShowCatalogType: Boolean,
     homescreenHideUnreleasedContent: Boolean,
+    homescreenFollowAddonsOrder: Boolean,
     homescreenItems: List<HomeCatalogSettingsItem>,
     homescreenCatalogLoading: Boolean,
     homescreenCatalogErrorMessage: String?,
+    addonListRows: List<AddonListRow>,
     metaScreenSettingsUiState: MetaScreenSettingsUiState,
     continueWatchingPreferencesUiState: ContinueWatchingPreferencesUiState,
     posterCardStyleUiState: PosterCardStyleUiState,
@@ -988,6 +1036,7 @@ private fun TabletSettingsScreen(
                         icon = category.icon,
                         selected = category == activeCategory,
                         onClick = {
+                            if (isDesktop) onSearchQueryChange("")
                             selectedCategory = category.name
                             if (page != SettingsPage.Root) {
                                 onPageChange(SettingsPage.Root)
@@ -1016,8 +1065,7 @@ private fun TabletSettingsScreen(
         }
 
         saveableStateHolder.SaveableStateProvider(page.name) {
-            var settingsSearchQuery by rememberSaveable { mutableStateOf("") }
-            var rootSearchVisible by rememberSaveable { mutableStateOf(false) }
+            var rootSearchVisible by rememberSaveable { mutableStateOf(isDesktop) }
             var rootSearchRevealAnimating by rememberSaveable { mutableStateOf(false) }
             val hapticFeedback = LocalHapticFeedback.current
             val hapticScope = rememberCoroutineScope()
@@ -1065,8 +1113,10 @@ private fun TabletSettingsScreen(
             }
             val watchPartyRowClick = watchPartyRow(onWatchPartyClick)
             Box(modifier = Modifier.fillMaxSize().nuvioContentEntry()) {
-                LazyColumn(
+                NuvioReorderableLazyColumn(
                     state = listState,
+                    onReorder = ::moveSettingsListRow,
+                    itemSpacing = 18.dp,
                     modifier = Modifier
                         .fillMaxSize()
                         .nestedScroll(rootSearchRevealConnection)
@@ -1077,7 +1127,7 @@ private fun TabletSettingsScreen(
                         end = 40.dp,
                         bottom = 40.dp + bottomOverlayPadding,
                     ),
-                    verticalArrangement = Arrangement.spacedBy(18.dp),
+                    scrollThresholdPadding = PaddingValues(top = topOffset, bottom = bottomOverlayPadding),
                 ) {
                     if (showInternalHeader) {
                         item {
@@ -1118,7 +1168,7 @@ private fun TabletSettingsScreen(
                                 isTablet = true,
                                 showSearchField = rootSearchVisible,
                                 animateSearchField = rootSearchRevealAnimating,
-                                onQueryChange = { settingsSearchQuery = it },
+                                onQueryChange = onSearchQueryChange,
                                 onTargetClick = { openSearchTarget(it) },
                             )
                             if (settingsSearchQuery.isBlank()) {
@@ -1179,7 +1229,6 @@ private fun TabletSettingsScreen(
                             onHomescreenClick = { openInlinePage(SettingsPage.Homescreen) },
                             onMetaScreenClick = { openInlinePage(SettingsPage.MetaScreen) },
                             onStreamsClick = { openInlinePage(SettingsPage.Streams) },
-                            onCollectionsClick = onCollectionsClick,
                             onContinueWatchingClick = { openInlinePage(SettingsPage.ContinueWatching) },
                             onPosterCustomizationClick = { openInlinePage(SettingsPage.PosterCustomization) },
                             onHoverPreviewClick = { openInlinePage(SettingsPage.HoverPreview) },
@@ -1211,6 +1260,7 @@ private fun TabletSettingsScreen(
                             upNextFromFurthestEpisode = continueWatchingPreferencesUiState.upNextFromFurthestEpisode,
                             useEpisodeThumbnails = continueWatchingPreferencesUiState.useEpisodeThumbnails,
                             showUnairedNextUp = continueWatchingPreferencesUiState.showUnairedNextUp,
+                            showPremieresInCw = continueWatchingPreferencesUiState.showPremieresInCw,
                             blurNextUp = continueWatchingPreferencesUiState.blurNextUp,
                             showResumePromptOnLaunch = continueWatchingPreferencesUiState.showResumePromptOnLaunch,
                             sortMode = continueWatchingPreferencesUiState.sortMode,
@@ -1226,6 +1276,8 @@ private fun TabletSettingsScreen(
                             onAddonsClick = { openInlinePage(SettingsPage.Addons) },
                             onPluginsClick = { openInlinePage(SettingsPage.Plugins) },
                             onMediaServersClick = { openInlinePage(SettingsPage.MediaServers) },
+                            onCatalogsClick = { openInlinePage(SettingsPage.Catalogs) },
+                            onCollectionsClick = onCollectionsClick,
                         )
                         SettingsPage.Usenet -> usenetSettingsContent(
                             isTablet = true,
@@ -1236,7 +1288,7 @@ private fun TabletSettingsScreen(
                         SettingsPage.UsenetSorting -> usenetSortingContent(isTablet = true)
                         SettingsPage.UsenetDiagnostics -> usenetDiagnosticsContent(isTablet = true)
                         SettingsPage.UsenetStats -> usenetStatsContent(isTablet = true)
-                        SettingsPage.Addons -> addonsSettingsContent()
+                        SettingsPage.Addons -> addonsSettingsContent(addonListRows)
                         SettingsPage.MediaServers -> mediaServersSettingsContent(
                             isTablet = true,
                             onServerClick = { openInlinePage(SettingsPage.MediaServer) },
@@ -1245,12 +1297,17 @@ private fun TabletSettingsScreen(
                             isTablet = true,
                             onBack = onNavigateBack,
                         )
-                        SettingsPage.Plugins -> if (AppFeaturePolicy.pluginsEnabled) pluginsSettingsContent() else addonsSettingsContent()
+                        SettingsPage.Plugins -> if (AppFeaturePolicy.pluginsEnabled) pluginsSettingsContent() else addonsSettingsContent(addonListRows)
                         SettingsPage.Homescreen -> homescreenSettingsContent(
                             isTablet = true,
                             heroEnabled = homescreenHeroEnabled,
                             showCatalogType = homescreenShowCatalogType,
                             hideUnreleasedContent = homescreenHideUnreleasedContent,
+                            items = homescreenItems,
+                        )
+                        SettingsPage.Catalogs -> catalogsSettingsContent(
+                            isTablet = true,
+                            followAddonsOrder = homescreenFollowAddonsOrder,
                             items = homescreenItems,
                             isCatalogLoading = homescreenCatalogLoading,
                             catalogErrorMessage = homescreenCatalogErrorMessage,

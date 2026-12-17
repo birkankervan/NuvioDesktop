@@ -60,10 +60,12 @@ internal actual fun IptvPreviewSurface(url: String?, modifier: Modifier, gate: I
     // host box (createPreview, no controls web view, no first-responder grab). Other OSes embed a
     // real child window and keep the shared create.
     val controller = remember(host) {
-        NativePlayerController(host, acceptHandoff = false, nativeLoadUrl = if (isMac) NativePlayerBridge::loadPreviewUrl else null, nativeCreate = { hostView, source, headers, playWhenReady, positionMs, _, decoder, rtx, rtxHdr, sink ->
+        NativePlayerController(host, acceptHandoff = false, nativeLoadUrl = if (isMac) NativePlayerBridge::loadPreviewUrl else null, nativeCreate = { hostView, source, headers, lavfOptions, playWhenReady, positionMs, fraction, _, decoder, rtx, rtxHdr, sink ->
             NativePlayerBridge.ensureLoaded()
             if (isMac) {
-                val previewSink = NativePlayerEventSink { type, value ->
+                val previewSink = object : NativePlayerEventSink {
+                    override fun onPlayerLog(prefix: String, level: Int, text: String) = sink.onPlayerLog(prefix, level, text)
+                    override fun onPlayerEvent(type: String, value: Double) {
                         when (type) {
                             "cursorActivity", "keepChromeVisible" -> controlsVisible = true
                             "hideChrome" -> controlsVisible = false
@@ -77,6 +79,7 @@ internal actual fun IptvPreviewSurface(url: String?, modifier: Modifier, gate: I
                             else -> sink.onPlayerEvent(type, value)
                         }
                     }
+                }
                 // Returning from the full player: its core is waiting in the handoff slot; take it back (no reconnect).
                 val returned = NativePlayerHandoff.take(source)?.let { taken ->
                     runCatching {
@@ -93,7 +96,7 @@ internal actual fun IptvPreviewSurface(url: String?, modifier: Modifier, gate: I
                     frame.x, frame.y, frame.w, frame.h,
                 )
             } else {
-                NativePlayerBridge.create(hostView, source, headers, playWhenReady, positionMs, "about:blank", decoder, rtx, rtxHdr, sink)
+                NativePlayerBridge.create(hostView, source, headers, lavfOptions, playWhenReady, positionMs, fraction, "about:blank", decoder, rtx, rtxHdr, sink)
             }
         })
     }
